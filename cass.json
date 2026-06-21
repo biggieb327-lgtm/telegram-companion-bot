@@ -29,6 +29,8 @@
         "role": "system"
       }
     },
-    "character_book": null
+    "character_book": {
+      "entries": []
+    }
   }
 }
