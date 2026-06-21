@@ -375,6 +375,9 @@ model_overrides = {}    # global var name (e.g. "NANOGPT_MODEL") -> model id, se
 setting_overrides = {}  # global var name (e.g. "SEARCH_ENABLED") -> value, set via /settings
 
 STATE_FILE = BASE_DIR / "state.json"
+CRON_FILE = BASE_DIR / "cron_jobs.json"
+JOKES_FILE = BASE_DIR / "jokes.json"
+WARDROBE_FILE = BASE_DIR / "wardrobe.json"
 
 
 def load_state():
@@ -506,7 +509,6 @@ def _check_joke_used(text: str):
         save_jokes()
 
 
-load_jokes()
 
 
 # --- Wardrobe ---
@@ -808,9 +810,7 @@ def _new_reminder_id() -> int:
 
 
 # --- Recurring tasks ("cron jobs") ---
-CRON_FILE = BASE_DIR / "cron_jobs.json"
-JOKES_FILE = BASE_DIR / "jokes.json"
-WARDROBE_FILE = BASE_DIR / "wardrobe.json"
+load_jokes()
 cron_jobs = []  # {"id":int, "chat_id":int, "schedule":{...}, "instruction":str}
 
 
