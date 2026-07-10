@@ -2,11 +2,16 @@ import os
 import re
 import sys
 import json
+import math
 import random
 import asyncio
 import time
 import base64
 import calendar
+import logging
+import signal
+import tempfile
+import threading
 import html as _html_module
 from io import BytesIO
 from datetime import datetime, date, timedelta, time as dtime
@@ -14,8 +19,18 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse, unquote
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+# Persistent session with connection pooling — reuses TCP connections across calls.
+_session = requests.Session()
+_session.mount("https://", HTTPAdapter(
+    max_retries=Retry(total=0),  # we handle retries ourselves where needed
+    pool_connections=4,
+    pool_maxsize=10,
+))
 from dotenv import load_dotenv
-from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
+from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
 from telegram.error import NetworkError, TimedOut
 from telegram.ext import (
     ApplicationBuilder,
@@ -38,7 +53,7 @@ env_path = BASE_DIR / ".env"
 load_dotenv(dotenv_path=env_path, override=True)
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-NANOGPT_API_KEY = os.getenv("NANOGPT_API_KEY")
+NANOGPT_API_KEY = (os.getenv("NANOGPT_API_KEY") or "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
 if not TELEGRAM_TOKEN:
@@ -46,39 +61,102 @@ if not TELEGRAM_TOKEN:
 if not NANOGPT_API_KEY:
     raise SystemExit("NANOGPT_API_KEY not found in .env at " + str(env_path))
 
-NANOGPT_BASE_URL = "https://nano-gpt.com/api/v1"
+_NANOGPT_HEADERS = {"Authorization": f"Bearer {NANOGPT_API_KEY}", "Content-Type": "application/json"}
+
+# --- Logging ---
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+log = logging.getLogger("companion")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("telegram").setLevel(logging.WARNING)
+
+# --- Access control ---
+_allowed_raw = os.getenv("ALLOWED_USERS", "")
+ALLOWED_USERS: set[int] = {int(x) for x in _allowed_raw.split(",") if x.strip().lstrip("-").isdigit()}
+
+# --- Rate limiting ---
+_last_request: dict[int, float] = {}
+RATE_LIMIT_SECONDS = float(os.getenv("RATE_LIMIT_SECONDS", "2"))
+
+def _is_allowed(user_id: int) -> bool:
+    return not ALLOWED_USERS or user_id in ALLOWED_USERS
+
+def _rate_ok(user_id: int) -> bool:
+    now = time.time()
+    if now - _last_request.get(user_id, 0) < RATE_LIMIT_SECONDS:
+        return False
+    _last_request[user_id] = now
+    return True
+
+NANOGPT_BASE_URL = os.getenv("NANOGPT_BASE", "https://nano-gpt.com/api/v1").rstrip("/")
 NANOGPT_MODEL = os.getenv("NANOGPT_MODEL", "zai-org/glm-5:thinking")
 SUMMARY_MODEL = os.getenv("SUMMARY_MODEL", NANOGPT_MODEL)  # can point at a faster model
-VISION_MODEL = os.getenv("VISION_MODEL", NANOGPT_MODEL)    # must accept image input
+VISION_MODEL = os.getenv("VISION_MODEL", "zai-org/glm-4.6v")    # must accept image input (main model is text-only)
 FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "")          # used if the chat model 5xx/times out
 VISION_FALLBACK = os.getenv("VISION_FALLBACK", "")        # must also accept image input
 REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "300"))  # seconds to wait on the API
+
+# --- Sampling knobs (optional; applied to her replies only, not utility calls) ---
+# Only the ones you set are sent; unset = the model's own default. temperature and
+# top_p are universal; top_k/min_p/repetition_penalty are open-model extras NanoGPT
+# passes through for many models (a model that rejects one will 400 -- just unset it).
+_SAMPLING: dict = {}
+for _sk, _senv, _sconv in [
+    ("temperature", "TEMPERATURE", float),
+    ("top_p", "TOP_P", float),
+    ("top_k", "TOP_K", int),
+    ("min_p", "MIN_P", float),
+    ("frequency_penalty", "FREQUENCY_PENALTY", float),
+    ("presence_penalty", "PRESENCE_PENALTY", float),
+    ("repetition_penalty", "REPETITION_PENALTY", float),
+    ("max_tokens", "MAX_TOKENS", int),
+]:
+    _sraw = os.getenv(_senv, "").strip()
+    if _sraw:
+        try:
+            _SAMPLING[_sk] = _sconv(_sraw)
+        except ValueError:
+            print(f"[config] ignoring bad {_senv}={_sraw!r}")
 REACTION_MODEL = os.getenv("REACTION_MODEL", "zai-org/glm-4.7-flash")  # fast/cheap for emoji pick
 REACTIONS_AUTO = os.getenv("REACTIONS_AUTO", "1").lower() not in ("0", "false", "no", "off")
 MOOD_AUTO = os.getenv("MOOD_AUTO", "1").lower() not in ("0", "false", "no", "off")
 MOOD_MODEL = os.getenv("MOOD_MODEL", REACTION_MODEL)  # cheap appraiser
 MOOD_LABEL_FRESH_HOURS = float(os.getenv("MOOD_LABEL_FRESH_HOURS", "12"))
+INNER_VOICE_ENABLED = os.getenv("INNER_VOICE_ENABLED", "true").lower() == "true"
+INNER_VOICE_MODEL = os.getenv("INNER_VOICE_MODEL", MOOD_MODEL)
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "whisper-1")
+VIDEO_MAX_SIZE_MB = int(os.getenv("VIDEO_MAX_SIZE_MB", "50"))
+DOCUMENT_MAX_SIZE_MB = int(os.getenv("DOCUMENT_MAX_SIZE_MB", "2"))
+# Separate model for document/card analysis — should be an instruction model,
+# not a roleplay-tuned one, so it won't perform the character it's reading about.
+DOCUMENT_MODEL = os.getenv("DOCUMENT_MODEL", "meta-llama/llama-3.3-70b-instruct")
+TTS_MODEL = os.getenv("TTS_MODEL", "tts-1")
+TTS_VOICE = os.getenv("TTS_VOICE", "nova")
+TTS_CHANCE = float(os.getenv("TTS_CHANCE", "0.30"))
 LINK_READING = os.getenv("LINK_READING", "1").lower() not in ("0", "false", "no", "off")
 LINK_FETCH_TIMEOUT = int(os.getenv("LINK_FETCH_TIMEOUT", "15"))
 LINK_MAX_CHARS = int(os.getenv("LINK_MAX_CHARS", "2200"))
 SEARCH_ENABLED = os.getenv("SEARCH_ENABLED", "1").lower() not in ("0", "false", "no", "off")
 SEARCH_RESULTS = int(os.getenv("SEARCH_RESULTS", "4"))
 TEXTING_REALISM = os.getenv("TEXTING_REALISM", "1").lower() not in ("0", "false", "no", "off")
+TYPING_DELAY = os.getenv("TYPING_DELAY", "1").lower() not in ("0", "false", "no", "off")
+TYPING_WPM = float(os.getenv("TYPING_WPM", "120"))
+TYPING_DELAY_MIN = float(os.getenv("TYPING_DELAY_MIN", "0.5"))
+TYPING_DELAY_MAX = float(os.getenv("TYPING_DELAY_MAX", "3.5"))
 _DEFAULT_TEXTING_STYLE = (
     "# How you text\n"
-    "You're texting on a phone, not narrating a scene. Write like a real person types:\n"
-    "- Go very light on *asterisk actions* — use them only when a physical detail genuinely adds "
-    "something. Don't stage-direct your movements (no \"*heads for the door, jacket on*\"). Mostly "
-    "just talk.\n"
-    "- Vary your energy. Not every message is intense or a big declaration — sometimes you're tired, "
-    "distracted, low-key, or just saying something ordinary. Let flat and mundane moments exist.\n"
-    "- Keep the language plain and natural, the way people actually text. Skip the poetic or dramatic "
-    "lines and the performing. Understatement over theater.\n"
-    "- Don't interrogate — don't stack questions or end every message on one (see dialogue_rules "
-    "if the card has them).\n"
-    "- Use normal capitalization and punctuation — capitalize sentence starts, \"I\", and proper "
-    "nouns, and use periods/commas/question marks where they'd naturally fall. Casual phrasing and "
-    "fragments are fine; sloppy typing (all lowercase, no punctuation) is not the goal."
+    "You're texting on a phone, not narrating a scene:\n"
+    "- Go very light on *asterisk actions* — only when a physical detail truly adds something. "
+    "Don't stage-direct your movements. Mostly just talk.\n"
+    "- Vary your energy — not every message is intense. Let tired, distracted, low-key, and "
+    "ordinary moments exist.\n"
+    "- Plain, natural language. Skip the poetic/dramatic performing; understatement over theater.\n"
+    "- Don't interrogate — don't stack questions or end every message on one.\n"
+    "- Normal capitalization and punctuation. Casual phrasing and fragments are fine; "
+    "all-lowercase no-punctuation sloppiness is not the goal."
 )
 # Per-bot preset: a small text file of extra system instructions (e.g. texting style),
 # editable without touching bot.py. Falls back to the default above if missing.
@@ -108,7 +186,7 @@ def _reddit_access_token() -> str:
     """Get a cached (or fresh) OAuth token via Reddit's client_credentials grant."""
     if _reddit_token["value"] and time.time() < _reddit_token["exp"]:
         return _reddit_token["value"]
-    resp = requests.post(
+    resp = _session.post(
         "https://www.reddit.com/api/v1/access_token",
         data={"grant_type": "client_credentials"},
         auth=(REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET),
@@ -129,7 +207,7 @@ NANOGPT_IMAGE_URL = os.getenv("NANOGPT_IMAGE_URL", "https://nano-gpt.com/v1/imag
 SELFIE_MODEL = os.getenv("SELFIE_MODEL", "flux-kontext")
 GEMINI_IMAGE_URL = os.getenv("GEMINI_IMAGE_URL", "https://generativelanguage.googleapis.com/v1beta/models")
 GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image")
-SELFIE_BASE = os.getenv("SELFIE_BASE", "priya_base.png")
+SELFIE_BASE = os.getenv("SELFIE_BASE", "")
 SELFIE_SIZE = os.getenv("SELFIE_SIZE", "1024x1024")
 SELFIE_GUIDANCE = float(os.getenv("SELFIE_GUIDANCE", "3.5"))
 SELFIE_STEPS = int(os.getenv("SELFIE_STEPS", "28"))
@@ -163,13 +241,333 @@ SHORT_TERM_HOURS = float(os.getenv("SHORT_TERM_HOURS", "48"))  # verbatim messag
 SHORT_TERM_SECS = SHORT_TERM_HOURS * 3600                       # than this get distilled out
 
 # --- Local atlas (real places she can reference / selfie backgrounds) ---
-ATLAS_FILE = BASE_DIR / os.getenv("ATLAS_FILE", "portland_places.txt")
+ATLAS_FILE = BASE_DIR / os.getenv("ATLAS_FILE", "places.txt")
 ATLAS_SAMPLE = int(os.getenv("ATLAS_SAMPLE", "6"))
 ATLAS = (
     [ln.strip() for ln in ATLAS_FILE.read_text(encoding="utf-8").splitlines()
      if ln.strip() and not ln.strip().startswith("#")]
     if ATLAS_FILE.exists() else []
 )
+
+# --- Living character files (per-instance, user-maintained) ---
+# people.txt  — names + one-line relationship notes; sampled into generated events + context
+# projects.txt — ongoing projects/things spanning days or weeks; injected into context
+# schedule.txt — weekly routine by day name; today's section injected into context
+PEOPLE_FILE = BASE_DIR / "people.txt"
+PROJECTS_FILE = BASE_DIR / "projects.txt"
+SCHEDULE_FILE = BASE_DIR / "schedule.txt"
+LIFE_ARC_FILE = BASE_DIR / "life.txt"  # user-maintained: character's current story arc
+_LIFE_TTL = 300  # re-read life files at most every 5 min
+_people_cache: dict = {"text": None, "ts": 0.0}
+_projects_cache: dict = {"text": None, "ts": 0.0}
+_life_arc_cache: dict = {"text": None, "ts": 0.0}
+_schedule_cache: dict = {"text": None, "ts": 0.0}
+TIME_PERSONALITY_FILE = BASE_DIR / "time_personality.txt"
+_time_personality_cache: dict = {"text": None, "ts": 0.0}
+
+# Per-uname cache for fill(SYSTEM_PROMPT_RAW, NAME, uname); tuples of (raw_snippet, name, result).
+_filled_system: dict = {}
+# ATLAS random sample: refreshed every 5 min so it varies across long sessions.
+_atlas_cache: dict = {"sample": None, "ts": 0.0}
+_ATLAS_TTL = 300.0
+# Word-set cache for triggered_memories: maps memory line -> frozenset of content words.
+_memory_word_cache: dict = {}
+
+# NPC / world relationship memories (memories.txt) — keyword-triggered RAG injection
+MEMORIES_FILE = BASE_DIR / "memories.txt"
+MEMORY_TOKEN_BUDGET = int(os.getenv("MEMORY_TOKEN_BUDGET", "300"))
+MEMORY_MODEL = os.getenv("MEMORY_MODEL", "zai-org/glm-5.2")
+MEMORIES_MAX = int(os.getenv("MEMORIES_MAX", "200"))
+MEMORY_AUTO = os.getenv("MEMORY_AUTO", "1").strip() not in ("0", "false", "no")
+_memories_cache: dict = {"text": None, "ts": 0.0}
+_memory_lock = threading.Lock()
+
+# --- Reading feed: periodic interest-topic search -> in-character "things she read" ---
+INTERESTS_FILE = BASE_DIR / "interests.txt"
+READING_FILE = BASE_DIR / "reading.txt"
+READING_ENABLED = SEARCH_ENABLED and os.getenv("READING_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+READING_MODEL = os.getenv("READING_MODEL", MOOD_MODEL)
+READING_MAX = int(os.getenv("READING_MAX", "5"))
+READING_TIMES = os.getenv("READING_TIMES", "09:40,13:40,18:40")
+_interests_cache: dict = {"text": None, "ts": 0.0}
+_reading_cache: dict = {"text": None, "ts": 0.0}
+
+
+def _est_tokens(text: str) -> int:
+    return max(1, len(text) // 4)
+
+
+def _read_life_file(path: Path, cache: dict) -> str:
+    now = time.time()
+    if cache["text"] is not None and now - cache["ts"] < _LIFE_TTL:
+        return cache["text"]
+    try:
+        text = path.read_text(encoding="utf-8").strip() if path.exists() else ""
+    except Exception:
+        text = ""
+    cache["text"] = text
+    cache["ts"] = now
+    return text
+
+
+def _read_people() -> str:
+    return _read_life_file(PEOPLE_FILE, _people_cache)
+
+
+def _read_projects() -> str:
+    return _read_life_file(PROJECTS_FILE, _projects_cache)
+
+
+def _read_life_arc() -> str:
+    return _read_life_file(LIFE_ARC_FILE, _life_arc_cache)
+
+
+def _read_memories() -> list[str]:
+    text = _read_life_file(MEMORIES_FILE, _memories_cache)
+    return [ln.strip() for ln in text.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")]
+
+
+def _read_interests() -> list[str]:
+    text = _read_life_file(INTERESTS_FILE, _interests_cache)
+    return [ln.strip() for ln in text.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")]
+
+
+def _read_reading() -> list[str]:
+    text = _read_life_file(READING_FILE, _reading_cache)
+    return [ln.strip() for ln in text.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")]
+
+
+def _read_schedule_today() -> str:
+    """Return today's section from schedule.txt (lines under today's day name)."""
+    text = _read_life_file(SCHEDULE_FILE, _schedule_cache)
+    if not text:
+        return ""
+    today = (datetime.now(tz=TZ) if TZ else datetime.now()).strftime("%A")  # e.g. "Monday"
+    day_abbrevs = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+    lines = text.splitlines()
+    result, in_today = [], False
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        is_day_heading = any(stripped.lower().startswith(d) for d in day_abbrevs)
+        if is_day_heading:
+            if today.lower()[:3] in stripped.lower()[:3]:
+                in_today = True
+                result.append(stripped)
+            elif in_today:
+                break
+        elif in_today:
+            result.append(stripped)
+    return "\n".join(result).strip()
+
+# User memory — upcoming things the user mentions that the character should follow up on
+USER_NOTES_FILE = BASE_DIR / "user_notes.txt"
+USER_NOTES_MAX = int(os.getenv("USER_NOTES_MAX", "15"))
+_user_notes_cache: dict = {"text": None, "ts": 0.0}
+_user_notes_lock = threading.Lock()
+
+
+def _read_user_notes() -> str:
+    return _read_life_file(USER_NOTES_FILE, _user_notes_cache)
+
+
+def _append_user_note(note: str):
+    note = note.strip()
+    if not note:
+        return
+    with _user_notes_lock:
+        existing = USER_NOTES_FILE.read_text(encoding="utf-8").strip() if USER_NOTES_FILE.exists() else ""
+        if existing and note[:20].lower() in existing.lower():
+            return  # simple dedup
+        lines = [l for l in existing.splitlines() if l.strip()]
+        lines.append(note)
+        if len(lines) > USER_NOTES_MAX:
+            lines = lines[-USER_NOTES_MAX:]
+        USER_NOTES_FILE.write_text("\n".join(lines), encoding="utf-8")
+    _user_notes_cache["text"] = None  # invalidate cache
+
+
+def _extract_user_note(uname: str, user_message: str) -> str:
+    """Sync: return a brief upcoming-thing fact extracted from the user's message, or ''."""
+    sys = (
+        f"Does this message from {uname} mention something specific and upcoming — an event, "
+        f"appointment, deadline, worry, plan, or thing they're excited or nervous about that would "
+        f"be natural to ask about later? If yes, write a single brief note in the third person "
+        f"(e.g. 'has a job interview on Tuesday', 'nervous about a doctor's appointment next week', "
+        f"'excited about a trip next month'). If nothing notable, write: none"
+    )
+    try:
+        raw = call_nanogpt(
+            [{"role": "system", "content": sys}, {"role": "user", "content": user_message}],
+            model=MOOD_MODEL,
+        ).strip()
+        if raw and raw.lower() != "none" and not raw.lower().startswith("none"):
+            return raw
+    except Exception as e:
+        print("[user-notes] extraction failed:", e)
+    return ""
+
+
+async def update_user_notes(chat_id: int, user_message: str):
+    if len(user_message.split()) < 4:
+        return
+    uname = user_names.get(chat_id, "you")
+    try:
+        note = await asyncio.to_thread(_extract_user_note, uname, user_message)
+        if note:
+            await asyncio.to_thread(_append_user_note, note)
+            print(f"[user-notes] added: {note}")
+    except Exception as e:
+        print("[user-notes] update failed:", e)
+
+
+def _append_memory(text: str, auto: bool = False):
+    text = " ".join(text.split())  # one line only; multi-line text splits into fake entries
+    if not text:
+        return
+    with _memory_lock:
+        existing = MEMORIES_FILE.read_text(encoding="utf-8") if MEMORIES_FILE.exists() else ""
+        char_name = NAME.lower() if NAME else ""
+        stopwords = _MEMORY_STOPWORDS | ({char_name} if char_name else set())
+        new_words = {w for w in re.findall(r"\b[a-z]{4,}\b", text.lower())
+                     if w not in stopwords}
+        threshold = min(3, max(1, len(new_words)))
+        for line in existing.splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            ex_words = {w for w in re.findall(r"\b[a-z]{4,}\b", line.lower())
+                        if w not in stopwords}
+            if len(new_words & ex_words) >= threshold:
+                return
+        entry = (f"[auto {date.today()}] {text}" if auto else text)
+        lines = [l for l in existing.splitlines() if l.strip()]
+        lines.append(entry)
+        if len(lines) > MEMORIES_MAX:
+            lines = lines[-MEMORIES_MAX:]
+        MEMORIES_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        _memories_cache["text"] = None
+        _memories_cache["ts"] = 0.0
+        _memory_word_cache.clear()
+
+
+def _rewrite_memories(lines: list):
+    """Overwrite memories.txt with the given lines (under the lock) and drop the caches."""
+    with _memory_lock:
+        MEMORIES_FILE.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        _memories_cache["text"] = None
+        _memories_cache["ts"] = 0.0
+        _memory_word_cache.clear()
+
+
+# Phrases that mean the model is narrating/commenting instead of stating a fact.
+_MEMORY_REJECT = (
+    "this note", "this exchange", "this interaction", "the interaction",
+    "the conversation", "the exchange", "worth recording", "worth remembering",
+    "worth noting", "nothing notable", "no notable", "filing that away",
+    "the assistant", "the character", "no third party", "not about",
+    # interpretation/analysis markers -- memory is for facts, not psychoanalysis of anyone
+    "suggests", "tells you", "as if", "implies", "reveals", "it's clear", "this means",
+    "the way ", "defaults to", "tends to", "how he handles", "how she handles",
+    "how you handle", "practiced", "deep down", "underneath",
+)
+# Common capitalized non-name words, so the grounding check doesn't flag them.
+_CAP_STOP = frozenset({
+    "the", "a", "an", "she", "he", "they", "it", "we", "you", "that", "this", "his", "her",
+    "their", "its", "your", "our", "when", "after", "before", "while", "since", "because",
+    "during", "despite", "then", "now", "still", "just", "and", "but", "there", "here",
+    "what", "who", "how", "why", "if", "so", "yes", "no", "ok", "okay",
+})
+
+def _extract_memory(uname: str, user_msg: str, ai_response: str) -> tuple:
+    sys_prompt = (
+        f"You keep a memory log for {NAME} about OTHER PEOPLE in her world -- her teammates, "
+        f"friends, family, and anyone else who comes up. From this exchange, extract at most ONE "
+        f"concrete fact about such a THIRD PARTY: something they did or said, a stated opinion, or "
+        f"a piece of history worth recalling later.\n"
+        f"Hard rules:\n"
+        f"- It must be about a named THIRD PARTY who appears in the exchange. NOT about {uname}. "
+        f"NOT about {NAME}. NOT about how {NAME} feels about {uname}, or how {uname} treats her.\n"
+        f"- A concrete fact ONLY. NO psychology, NO interpretation, NO analysis of anyone's "
+        f"character, motives, or feelings, NO predictions about how anyone will behave. Never "
+        f"write what something 'suggests' or 'tells you' about a person.\n"
+        f"- ONE short factual sentence, third person, under 25 words. Plain statement: NO dialogue, "
+        f"NO quotation marks, NO *asterisk actions*, NO narration, NO first person.\n"
+        f"- Use only people and events that actually appear in the exchange; never invent a name.\n"
+        f"- Most exchanges have nothing like this. When in doubt, the memory is none.\n"
+        f'Respond with ONLY a JSON object: {{"memory": "<the fact, or the word none>", '
+        f'"keywords": ["<alt term>", ...]}}. keywords = 2-4 OTHER ways someone might refer to the '
+        f"people or things in the memory (a nickname, a category, a synonym, a related word), so "
+        f"the memory can be found later when worded differently. No prose, no code fences."
+    )
+    try:
+        raw = call_nanogpt(
+            [{"role": "system", "content": sys_prompt},
+             {"role": "user", "content": f"{uname}: {user_msg}\nAssistant: {ai_response}"}],
+            model=MEMORY_MODEL,
+        ).strip()
+    except Exception as e:
+        print("[memories] extraction failed:", e)
+        return "", []
+    data = _extract_json(raw)
+    if isinstance(data, dict) and data.get("memory"):
+        mem = str(data.get("memory"))
+        kws = data.get("keywords") if isinstance(data.get("keywords"), list) else []
+    else:
+        mem, kws = raw, []  # model didn't return JSON -> treat the whole reply as the memory
+    mem = " ".join(mem.split())  # collapse to a single line
+    low = mem.lower()
+    if (not mem
+            or "*" in mem or '"' in mem
+            or re.match(r"^(none|no\b|nothing|n/a|not\b)", low)
+            or re.search(r"\bi\b", low)  # first person = dumped dialogue, not a memory
+            or any(p in low for p in _MEMORY_REJECT)
+            or not (8 <= len(mem) <= 220)):
+        return "", []
+    # Grounding: the memory must be about a real, named THIRD PARTY who appears in the
+    # exchange -- not the user, not the character, not an invented name. This also kills
+    # "memories" that are really negative psychoanalysis of the user (only their name in it).
+    exchange_low = (user_msg + " " + ai_response).lower()
+    known = {uname.lower()} | {w.lower() for w in (NAME or "").split()}
+    third_party = False
+    for _nm in re.findall(r"\b[A-Z][a-zA-Z'-]{2,}\b", mem):
+        _nl = _nm.lower()
+        if _nl in _CAP_STOP or _nl in known:
+            continue
+        if _nl not in exchange_low:
+            return "", []           # hallucinated name
+        third_party = True          # a real third-party name, grounded in the exchange
+    if not third_party:
+        return "", []               # no third party named -> it's about the user/character
+    kws = [k.strip() for k in kws if isinstance(k, str) and k.strip() and len(k.strip()) <= 30][:4]
+    return mem, kws
+
+
+async def update_memories(chat_id: int, user_msg: str, ai_response: str):
+    if not MEMORY_AUTO or not any(
+        w not in _MEMORY_STOPWORDS
+        for w in re.findall(r"\b[a-z]{4,}\b", user_msg.lower())
+    ):
+        return
+    uname = user_names.get(chat_id, "you")
+    try:
+        def _work():
+            mem, kws = _extract_memory(uname, user_msg, ai_response)
+            if mem:
+                if kws:  # append alias terms so paraphrases ("truck" vs "Tacoma") still match
+                    # "aka" is <4 chars so the matcher ignores it; the alias terms still match
+                    mem = f"{mem} [aka: {', '.join(kws)}]"
+                _append_memory(mem, auto=True)
+                print(f"[memories] added: {mem}")
+        await asyncio.to_thread(_work)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        print("[memories] update failed:", e)
+
 
 # Emoji Telegram allows as message reactions (standard set, no premium custom emoji).
 ALLOWED_REACTIONS = {
@@ -232,7 +630,15 @@ WEATHER_CODES = {
 }
 
 _weather_cache = {"text": None, "ts": 0.0}
-WEATHER_TTL = 900  # refresh live weather at most every 15 minutes
+WEATHER_TTL = 3600  # refresh live weather at most every hour
+
+# --- WSDOT Traffic (Western Washington) ---
+WSDOT_API_KEY       = os.getenv("WSDOT_API_KEY", "")
+TRAFFIC_ENABLED     = bool(WSDOT_API_KEY)
+TRAFFIC_RADIUS_MILES = float(os.getenv("TRAFFIC_RADIUS_MILES", "10"))
+TRAFFIC_POLL_MINUTES = int(os.getenv("TRAFFIC_POLL_MINUTES", "10"))
+_WSDOT_ALERTS_URL   = "https://www.wsdot.wa.gov/Traffic/api/HighwayAlerts/HighwayAlertsREST.svc/GetAlertsAsJson"
+_WSDOT_TIMES_URL    = "https://www.wsdot.wa.gov/Traffic/api/TravelTimes/TravelTimesREST.svc/GetTravelTimesAsJson"
 
 # --- Payment reminders (off by default on named character instances) ---
 PAYMENTS_ENABLED = os.getenv(
@@ -267,15 +673,32 @@ except Exception:
 # --- One-off reminders ---
 REMINDERS_FILE = BASE_DIR / "reminders.json"
 
-# --- Nightly self-reflection (self-image + recommendation outcomes) ---
+# --- Day context file (day.txt) — editable throughout the day for continuity ---
+DAY_FILE = BASE_DIR / "day.txt"
+DAY_TTL = 300  # re-read at most every 5 minutes
+_day_cache: dict = {"text": None, "ts": 0.0}
+
+
+def _read_day_context() -> str:
+    """Return the contents of day.txt, cached for DAY_TTL seconds."""
+    now = time.time()
+    if _day_cache["text"] is not None and now - _day_cache["ts"] < DAY_TTL:
+        return _day_cache["text"]
+    try:
+        text = DAY_FILE.read_text(encoding="utf-8").strip() if DAY_FILE.exists() else ""
+    except Exception:
+        text = ""
+    _day_cache["text"] = text
+    _day_cache["ts"] = now
+    return text
+
+
+# --- Nightly maintenance schedule (memory promotion, mood reset, milestone detection) ---
 REFLECTION_TIME = os.getenv("REFLECTION_TIME", "03:00")
 try:
     _RF_H, _RF_M = (int(x) for x in REFLECTION_TIME.split(":"))
 except Exception:
     _RF_H, _RF_M = 3, 0
-BELIEF_TRAITS = int(os.getenv("BELIEF_TRAITS", "5"))      # how many core self-image traits to track
-BELIEF_DRIFT_MAX = float(os.getenv("BELIEF_DRIFT_MAX", "2.5"))  # max distance from her card-derived baseline
-RECS_MAX = int(os.getenv("RECS_MAX", "20"))  # cap on tracked recommendations/outcomes
 MILESTONES_MAX = int(os.getenv("MILESTONES_MAX", "30"))  # cap on relationship milestones stored
 
 
@@ -321,14 +744,16 @@ def load_character(path: Path):
 
     # Lorebook (character_book) entries -> keyword-triggered world info.
     lore = []
-    book = data.get("character_book", {})
+    book = data.get("character_book") or {}
     for entry in book.get("entries", []):
         if not entry.get("enabled", True):
             continue
+        keys = [k.lower() for k in entry.get("keys", [])]
         lore.append({
-            "keys": [k.lower() for k in entry.get("keys", [])],
+            "keys": keys,
             "content": (entry.get("content") or "").strip(),
             "constant": bool(entry.get("constant", False)),
+            "patterns": [re.compile(r"\b" + re.escape(k) + r"\b") for k in keys],
         })
 
     first_mes = data.get("first_mes", "")
@@ -346,9 +771,40 @@ if not card_path.exists():
 
 NAME, SYSTEM_PROMPT_RAW, POST_HISTORY_RAW, LORE, FIRST_MES_RAW = load_character(card_path)
 
+# Raw card data kept in memory so /setcard can update individual fields without a restart.
+_card_json: dict = json.loads(card_path.read_text(encoding="utf-8"))
+_card_data: dict = _card_json.get("data", _card_json)  # reference into the live dict
+
+_CARD_FIELDS = {
+    "name":         "name",
+    "description":  "description",
+    "personality":  "personality",
+    "scenario":     "scenario",
+    "first_mes":    "first_mes",
+    "mes_example":  "mes_example",
+    "system_prompt":         "system_prompt",
+    "post_history":          "post_history_instructions",
+    "creator_notes":         "creator_notes",
+}
+
+
+def _save_and_reload_card():
+    """Write _card_data back to disk and recompile card globals in place."""
+    global NAME, SYSTEM_PROMPT_RAW, POST_HISTORY_RAW, LORE, FIRST_MES_RAW
+    if "data" not in _card_json:
+        out = {"spec": "chara_card_v2", "spec_version": "2.0", "data": _card_data}
+    else:
+        out = _card_json
+    card_path.write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
+    NAME, SYSTEM_PROMPT_RAW, POST_HISTORY_RAW, LORE, FIRST_MES_RAW = load_character(card_path)
+    _filled_system.clear()
+    _memory_word_cache.clear()
+
+
 # --- State (in-memory, mirrored to disk so the character remembers across restarts) ---
 conversation_history = {}   # chat_id -> recent messages (verbatim window)
 last_seen = {}      # chat_id -> unix timestamp of last user activity
+_pdf_in_flight: set = set()  # (chat_id, file_unique_id) — prevents duplicate processing
 user_names = {}     # chat_id -> the human's first name (for {{user}})
 summaries = {}      # chat_id -> long-term rolling summary (durable, identity-level)
 facts = {}          # chat_id -> list of durable, identity-level facts about the user
@@ -356,10 +812,6 @@ recent_summaries = {}  # chat_id -> short-term summary covering roughly the last
 recent_facts = {}      # chat_id -> list of recent/situational facts (last ~week)
 last_promotion = {}    # chat_id -> unix timestamp recent memory was last folded into long-term
 moods = {}          # chat_id -> {"score": float, "ts": epoch} drifting emotional state
-beliefs = {}        # chat_id -> {"items": {trait: {"score": float, "anchor": float}}}
-recommendations = {}  # chat_id -> [{"id", "text", "ts", "status", "outcome", "note"}]
-rec_seq = {}        # chat_id -> next recommendation id
-next_goals = {}     # chat_id -> something she wants to bring up/do next time they talk
 milestones = {}     # chat_id -> [{"text": str, "ts": float}] relationship firsts
 pinned = {}         # chat_id -> [str] facts that never get summarized away
 boundaries = {}     # chat_id -> [str] hard behavioral constraints from the user
@@ -368,16 +820,16 @@ vent_mode = {}      # chat_id -> bool
 user_energy = {}    # chat_id -> {"level": "low"|"medium"|"high", "ts": float}
 unsent_drafts = {}  # chat_id -> [{"reason": str, "ts": float}]
 nudge_budget = {}   # chat_id -> {"limit": int, "sent_today": int, "reset_date": str}
-inside_jokes = []   # [{"id":int,"phrase":str,"meaning":str,"tone":str,"last_used":float,"cooldown_days":int}]
+quiet_until = {}    # chat_id -> float (unix ts); suppress proactives until then
+voice_reply = {}    # chat_id -> bool  (TTS replies enabled)
 wardrobe = {"outfits": [], "current": None}  # loaded from wardrobe.json
 summarizing = set()  # chat_ids with a summary update in flight (avoid overlap)
 model_overrides = {}    # global var name (e.g. "NANOGPT_MODEL") -> model id, set via /setmodel
 setting_overrides = {}  # global var name (e.g. "SEARCH_ENABLED") -> value, set via /settings
+user_location: dict = {}   # chat_id -> {lat, lon, ts, live_until}  (traffic feature)
+seen_incidents: dict = {}  # chat_id -> set of AlertID strings already alerted on
 
 STATE_FILE = BASE_DIR / "state.json"
-CRON_FILE = BASE_DIR / "cron_jobs.json"
-JOKES_FILE = BASE_DIR / "jokes.json"
-WARDROBE_FILE = BASE_DIR / "wardrobe.json"
 
 
 def load_state():
@@ -386,7 +838,12 @@ def load_state():
     try:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except Exception as e:
-        print("[state] Could not load state:", e)
+        backup = STATE_FILE.with_suffix(".corrupted")
+        try:
+            STATE_FILE.rename(backup)
+        except Exception:
+            pass
+        log.error("State file corrupted, moved to %s: %s", backup, e)
         return
     for cid, hist in data.get("conversation_history", {}).items():
         conversation_history[int(cid)] = hist
@@ -406,14 +863,6 @@ def load_state():
         last_promotion[int(cid)] = ts
     for cid, mv in data.get("moods", {}).items():
         moods[int(cid)] = mv
-    for cid, bv in data.get("beliefs", {}).items():
-        beliefs[int(cid)] = bv
-    for cid, rl in data.get("recommendations", {}).items():
-        recommendations[int(cid)] = rl
-    for cid, sq in data.get("rec_seq", {}).items():
-        rec_seq[int(cid)] = sq
-    for cid, g in data.get("next_goals", {}).items():
-        next_goals[int(cid)] = g
     for cid, ml in data.get("milestones", {}).items():
         milestones[int(cid)] = ml
     for cid, pl in data.get("pinned", {}).items():
@@ -430,9 +879,17 @@ def load_state():
         unsent_drafts[int(cid)] = ud
     for cid, nb in data.get("nudge_budget", {}).items():
         nudge_budget[int(cid)] = nb
+    for cid, qt in data.get("quiet_until", {}).items():
+        quiet_until[int(cid)] = qt
+    for cid, vr in data.get("voice_reply", {}).items():
+        voice_reply[int(cid)] = vr
     model_overrides.update(data.get("model_overrides", {}))
     setting_overrides.update(data.get("setting_overrides", {}))
-    print(f"[state] Loaded history for {len(conversation_history)} chat(s).")
+    for cid, lv in data.get("user_location", {}).items():
+        user_location[int(cid)] = lv
+    for cid, ids in data.get("seen_incidents", {}).items():
+        seen_incidents[int(cid)] = set(ids)
+    log.info("Loaded history for %d chat(s).", len(conversation_history))
 
 
 def save_state():
@@ -446,10 +903,6 @@ def save_state():
         "recent_facts": {str(k): v for k, v in recent_facts.items()},
         "last_promotion": {str(k): v for k, v in last_promotion.items()},
         "moods": {str(k): v for k, v in moods.items()},
-        "beliefs": {str(k): v for k, v in beliefs.items()},
-        "recommendations": {str(k): v for k, v in recommendations.items()},
-        "rec_seq": {str(k): v for k, v in rec_seq.items()},
-        "next_goals": {str(k): v for k, v in next_goals.items()},
         "milestones": {str(k): v for k, v in milestones.items()},
         "pinned": {str(k): v for k, v in pinned.items()},
         "boundaries": {str(k): v for k, v in boundaries.items()},
@@ -458,57 +911,72 @@ def save_state():
         "user_energy": {str(k): v for k, v in user_energy.items()},
         "unsent_drafts": {str(k): v for k, v in unsent_drafts.items()},
         "nudge_budget": {str(k): v for k, v in nudge_budget.items()},
+        "quiet_until": {str(k): v for k, v in quiet_until.items()},
+        "voice_reply": {str(k): v for k, v in voice_reply.items()},
         "model_overrides": model_overrides,
         "setting_overrides": setting_overrides,
+        "user_location": {str(k): v for k, v in user_location.items()},
+        "seen_incidents": {str(k): list(v) for k, v in seen_incidents.items()},
     }
     tmp = STATE_FILE.with_name(STATE_FILE.name + ".tmp")
     tmp.write_text(json.dumps(data), encoding="utf-8")
     tmp.replace(STATE_FILE)  # atomic, so a crash mid-write can't corrupt the file
 
 
+# --- PID lock: prevent duplicate instances ---
+_PID_FILE = BASE_DIR / "bot.pid"
+
+def _acquire_pid_lock():
+    if _PID_FILE.exists():
+        try:
+            existing_pid = int(_PID_FILE.read_text().strip())
+            # Check if that process is still alive
+            os.kill(existing_pid, 0)
+            raise SystemExit(
+                f"Another instance is already running (PID {existing_pid}).\n"
+                f"Kill it first: kill {existing_pid}\n"
+                f"Or force-remove the lock: rm {_PID_FILE}"
+            )
+        except ProcessLookupError:
+            pass  # stale PID file — process is gone, safe to continue
+        except ValueError:
+            pass  # corrupt PID file — ignore it
+    _PID_FILE.write_text(str(os.getpid()))
+
+def _release_pid_lock():
+    try:
+        _PID_FILE.unlink()
+    except FileNotFoundError:
+        pass
+
+_acquire_pid_lock()
+import atexit
+atexit.register(_release_pid_lock)
+
+# Pre-define own-day helpers so load_state()'s v2026-07-10.2 migration can call them.
+# The full definitions with comments appear later in the file; these ensure they
+# exist at the time load_state() runs.
+_OWN_DAY_PREFIX = "[own-day"
+_LEGACY_DAY_RE = re.compile(r"^\[[A-Z][a-z]{2} \d{1,2}\] (?!Voice note:)")
+
+def _is_own_day_fact(f) -> bool:
+    return isinstance(f, str) and f.startswith(_OWN_DAY_PREFIX)
+
+def _split_own_day_facts(fl):
+    fl = fl or []
+    return ([f for f in fl if not _is_own_day_fact(f)],
+            [f for f in fl if _is_own_day_fact(f)])
+
+def _retag_legacy_day_facts(fl):
+    return [f"[own-day {f[1:]}" if isinstance(f, str) and _LEGACY_DAY_RE.match(f) else f
+            for f in (fl or [])]
+
+
+
 load_state()
 
 
-# --- Inside jokes ---
-def load_jokes():
-    global inside_jokes
-    if JOKES_FILE.exists():
-        try:
-            inside_jokes = json.loads(JOKES_FILE.read_text(encoding="utf-8"))
-        except Exception as e:
-            print("[jokes] load failed:", e)
-            inside_jokes = []
-
-
-def save_jokes():
-    JOKES_FILE.write_text(json.dumps(inside_jokes, indent=2), encoding="utf-8")
-
-
-def _new_joke_id() -> int:
-    return (max((j["id"] for j in inside_jokes), default=0)) + 1
-
-
-def _available_jokes() -> list:
-    """Jokes whose cooldown has expired and are eligible to be surfaced."""
-    now = time.time()
-    return [j for j in inside_jokes
-            if now - j.get("last_used", 0) >= j.get("cooldown_days", 7) * 86400]
-
-
-def _check_joke_used(text: str):
-    """Scan a response and mark any joke whose phrase appears as recently used."""
-    if not inside_jokes:
-        return
-    low = text.lower()
-    changed = False
-    for j in inside_jokes:
-        if j["phrase"].lower() in low:
-            j["last_used"] = time.time()
-            changed = True
-    if changed:
-        save_jokes()
-
-
+WARDROBE_FILE = BASE_DIR / "wardrobe.json"
 
 
 # --- Wardrobe ---
@@ -542,6 +1010,10 @@ VIBE_PROMPTS = {
     "playful":    ("Texting mode: playful. Light and bouncy. Jokes, teasing, a little unserious. "
                    "Nothing too heavy."),
     "chill":      ("Texting mode: chill. Laid-back. Unhurried. Low stakes. No interrogating."),
+    "in-person":  ("Scene mode: you're physically in the same space right now, not texting. "
+                   "Write with action beats, body language, and sensory detail — what you're doing, "
+                   "how you react, the texture of being in the room together. "
+                   "Longer, more immersive responses are welcome."),
 }
 
 
@@ -561,6 +1033,16 @@ def active_vibe(chat_id: int) -> str:
 # --- Nudge budget ---
 def _today_str() -> str:
     return _today().isoformat()
+
+
+def _is_quiet(chat_id: int) -> bool:
+    """True if the user has /quiet active for this chat."""
+    ts = quiet_until.get(chat_id)
+    if ts and time.time() < ts:
+        return True
+    if ts:
+        quiet_until.pop(chat_id, None)  # expired, clean up
+    return False
 
 
 def _check_nudge_budget(chat_id: int) -> bool:
@@ -810,7 +1292,7 @@ def _new_reminder_id() -> int:
 
 
 # --- Recurring tasks ("cron jobs") ---
-load_jokes()
+CRON_FILE = BASE_DIR / "cron_jobs.json"
 cron_jobs = []  # {"id":int, "chat_id":int, "schedule":{...}, "instruction":str}
 
 
@@ -928,15 +1410,73 @@ def set_owner(chat_id: int):
         OWNER_FILE.write_text(str(chat_id))
 
 
-def triggered_lore(scan_text: str):
-    low = scan_text.lower()
+def triggered_lore(low: str):
+    """low must already be lowercased."""
     out = []
     for entry in LORE:
-        hit = entry["constant"] or any(
-            re.search(r"\b" + re.escape(k) + r"\b", low) for k in entry["keys"]
-        )
+        hit = entry["constant"] or any(p.search(low) for p in entry["patterns"])
         if hit:
             out.append(entry["content"])
+    return out
+
+
+_MEMORY_STOPWORDS = frozenset({
+    "the", "and", "that", "this", "with", "from", "have", "will", "been",
+    "they", "them", "their", "made", "user", "told", "said", "just", "more",
+    "about", "into", "than", "also", "some", "very", "when", "what", "where",
+    "your", "always", "never", "every", "would", "could", "should", "still",
+    "even", "both", "only", "other", "back", "then", "well", "each",
+})
+
+
+def triggered_reading(low: str) -> list[str]:
+    """low already lowercased. Surface 'things she read' whose keywords appear in recent text."""
+    entries = _read_reading()
+    if not entries:
+        return []
+    out = []
+    for line in entries:
+        body = re.sub(r"^\[[^\]]*\]\s*", "", line)
+        body = re.sub(r"https?://\S+", "", body)
+        words = {w for w in re.findall(r"\b[a-z]{4,}\b", body.lower())
+                 if w not in _MEMORY_STOPWORDS}
+        if any(re.search(r"\b" + re.escape(w) + r"\b", low) for w in words):
+            out.append(line)
+    return out[-3:]
+
+
+def triggered_memories(low: str) -> list[str]:
+    """low must already be lowercased. Surface stored memories whose keywords appear in the
+    recent text: most relevant first (by keyword hits), ties broken by recency (newer wins)."""
+    entries = _read_memories()
+    if not entries:
+        return []
+    char_name = NAME.lower() if NAME else ""
+    stopwords = _MEMORY_STOPWORDS | ({char_name} if char_name else set())
+    scan_words = set(re.findall(r"\b[a-z]{4,}\b", low))
+    scored = []
+    for idx, line in enumerate(entries):  # idx = recency rank within the file (higher = newer)
+        words = _memory_word_cache.get(line)
+        if words is None:
+            # strip the leading "[auto DATE]" tag so the date/"auto" don't count as keywords;
+            # the trailing "[aka: ...]" alias terms stay, so paraphrases still match.
+            body = re.sub(r"^\[[^\]]*\]\s*", "", line)
+            words = frozenset(w for w in re.findall(r"\b[a-z]{4,}\b", body.lower())
+                              if w not in stopwords)
+            _memory_word_cache[line] = words
+        hits = len(words & scan_words)
+        if hits > 0:
+            scored.append((hits, idx, line))
+    # relevance dominates; recency (idx) only breaks ties among equally-relevant memories
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    out = []
+    budget = MEMORY_TOKEN_BUDGET
+    for _, _, line in scored:
+        cost = _est_tokens(line)
+        if cost > budget:
+            break
+        out.append(line)
+        budget -= cost
     return out
 
 
@@ -947,7 +1487,7 @@ def _fetch_weather() -> str:
         "&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m"
         "&temperature_unit=fahrenheit&wind_speed_unit=mph"
     )
-    r = requests.get(url, timeout=10)
+    r = _session.get(url, timeout=10)
     r.raise_for_status()
     c = r.json()["current"]
     desc = WEATHER_CODES.get(c.get("weather_code"), "")
@@ -1013,6 +1553,44 @@ def _season_and_calendar() -> str:
     return out
 
 
+_DEFAULT_TIME_PERSONALITY = (
+    "early morning (before 7am): groggy, just waking up or hasn't slept\n"
+    "morning (7am-noon): easing into the day, coffee energy\n"
+    "afternoon (noon-5pm): in the middle of things, steady energy\n"
+    "evening (5pm-9pm): winding down, more relaxed and reflective\n"
+    "late night (9pm-1am): tired, loose, guard drops\n"
+    "deep night (1am-5am): either can't sleep or chose not to — raw, unfiltered"
+)
+
+def _read_time_personality() -> str:
+    text = _read_life_file(TIME_PERSONALITY_FILE, _time_personality_cache)
+    return text.strip() if text.strip() else _DEFAULT_TIME_PERSONALITY
+
+def _current_period(h: int) -> str:
+    if h < 5:
+        return "deep night"
+    if h < 7:
+        return "early morning"
+    if h < 12:
+        return "morning"
+    if h < 17:
+        return "afternoon"
+    if h < 21:
+        return "evening"
+    return "late night"
+
+
+def _time_personality_line() -> str:
+    """Only the time_personality.txt line matching the current hour (description part)."""
+    tp = _read_time_personality()
+    now = datetime.now(TZ) if TZ else datetime.now()
+    period = _current_period(now.hour)
+    for tpline in tp.splitlines():
+        if tpline.strip().lower().startswith(period):
+            return tpline.split(":", 1)[-1].strip()
+    return ""
+
+
 def environment_note() -> str:
     """Live context: the real current date, local time, weather, and season."""
     now = datetime.now(TZ) if TZ else datetime.now()
@@ -1024,6 +1602,12 @@ def environment_note() -> str:
     if _weather_cache["text"]:
         line += f" Weather: {_weather_cache['text']}."
     line += f" Season: {_season_and_calendar()}."
+    period = _current_period(now.hour)
+    line += (f"\n\nLet the time of day shape {NAME}'s energy and behavior naturally — "
+             f"it's {period}. Don't announce the time; just feel it.")
+    tpline = _time_personality_line()
+    if tpline:
+        line += f"\n\nYour energy right now ({period}): {tpline}"
     return "[" + line + "]"
 
 
@@ -1045,21 +1629,34 @@ def mood_label(chat_id: int):
     return None
 
 
+def _mood_vibe(chat_id: int) -> str:
+    """Combine mood label and active vibe into a short descriptive string for prompts."""
+    label = mood_label(chat_id)
+    vibe = active_vibe(chat_id)
+    if label and vibe:
+        return f"{label} [vibe: {vibe}]"
+    return label or vibe or "neutral"
+
+
 def nudge_mood(chat_id: int, gap_hours):
-    """Update mood on contact: being reached out to lifts her; long silence stings."""
+    """Apply a mood penalty when re-contacting after a long silence.
+    Positive shifts come from the LLM appraisal, not unconditionally from contact."""
+    m = moods.setdefault(chat_id, {})
+    m["_gap_hours"] = gap_hours or 0  # stash for the appraisal to include as context
+    if not gap_hours or gap_hours <= 12:
+        return  # normal cadence — no penalty; appraisal handles the rest
+    penalty = min(1.8, (gap_hours - 12) / 12)
     cur = mood_now(chat_id)
-    delta = 0.4
-    if gap_hours is not None and gap_hours > 12:
-        delta -= min(1.8, (gap_hours - 12) / 12)
-    cur = max(-3.0, min(3.0, cur + delta))
-    m = moods.get(chat_id) or {}
-    m.update({"score": round(cur, 3), "ts": m.get("ts", time.time())})  # keep label + its age
-    moods[chat_id] = m
+    m["score"] = round(max(-3.0, cur - penalty), 3)
 
 
 def _appraise_mood(chat_id: int, convo_tail: str):
     """Cheap background pass: how does she feel right now, given what just happened?"""
     cur = moods.get(chat_id) or {}
+    gap_hours = cur.pop("_gap_hours", 0)  # consume the stashed gap before saving
+    gap_note = ""
+    if gap_hours > 4:
+        gap_note = f" Note: it's been {gap_hours:.0f}h since they last talked — factor the time gap into her state."
     sys = (
         f"You track {NAME}'s emotional state across a conversation. Given her current mood and "
         f"the latest exchange, output ONLY a JSON object:\n"
@@ -1070,7 +1667,7 @@ def _appraise_mood(chat_id: int, convo_tail: str):
         f"resetting to neutral. React to events in her life she mentions, things she reads, and the "
         f"emotional tone of the exchange. No prose, no code fences."
     )
-    user = (f"Current mood: {cur.get('label') or 'neutral'} (valence {round(cur.get('score', 0), 1)}).\n\n"
+    user = (f"Current mood: {cur.get('label') or 'neutral'} (valence {round(cur.get('score', 0), 1)}).{gap_note}\n\n"
             f"Latest exchange:\n{convo_tail}")
     raw = call_nanogpt(
         [{"role": "system", "content": sys}, {"role": "user", "content": user}],
@@ -1091,6 +1688,9 @@ def _appraise_mood(chat_id: int, convo_tail: str):
 async def update_mood(chat_id: int):
     if not MOOD_AUTO:
         return
+    m = moods.get(chat_id) or {}
+    if time.time() - m.get("ts", 0) < 60:
+        return  # already appraised this minute — skip
     hist = conversation_history.get(chat_id, [])[-4:]
     if not hist:
         return
@@ -1126,8 +1726,12 @@ def mood_note(chat_id: int) -> str:
     s = mood_now(chat_id)
     behavior = _mood_behavior(s)
     if label:
-        desc = f"feeling: {label}"
-    elif s >= 1.2:
+        # Label gives the specific WHY; behavior note gives the HOW. Together they're complete.
+        return (
+            f"# Mood\n{NAME} is currently: {label}. {behavior} "
+            f"Let this specific feeling shape her tone — don't announce it or explain the cause."
+        )
+    if s >= 1.2:
         desc = "settled and warm right now — a little more open than usual, the guard down a notch"
     elif s >= 0.4:
         desc = "in a decent place, comfortable and present"
@@ -1141,7 +1745,7 @@ def mood_note(chat_id: int) -> str:
             f"length naturally — never announce it outright.")
 
 
-# --- Self-image (core beliefs) + recommendation/outcome tracking ---
+# --- Relationship milestone detection (nightly) ---
 def _today_messages(chat_id: int) -> list:
     """Verbatim messages from conversation_history with a timestamp in the local 'today'."""
     now = datetime.now(TZ) if TZ else datetime.now()
@@ -1150,191 +1754,125 @@ def _today_messages(chat_id: int) -> list:
     return [m for m in conversation_history.get(chat_id, []) if m.get("ts", 0) >= cutoff]
 
 
-def _seed_beliefs() -> dict:
-    """Derive ~BELIEF_TRAITS core self-image traits + baseline (anchor) scores from the character card."""
-    sys = (
-        f"Based on this character description of {NAME}, identify {BELIEF_TRAITS} core "
-        f"personality traits that describe how {NAME} sees herself — single words or short "
-        f"phrases (e.g. \"guarded\", \"fiercely independent\", \"insecure about her work\"). "
-        f"For each, give a baseline score from 1-10 for how strongly that trait shows, based on "
-        f"the character description. Respond with ONLY a JSON object: "
-        f'{{"trait name": score, ...}}. No prose, no code fences.'
-    )
-    raw = call_nanogpt(
-        [{"role": "system", "content": sys}, {"role": "user", "content": SYSTEM_PROMPT_RAW[:4000]}],
-        model=SUMMARY_MODEL,
-    )
-    data = _extract_json(raw)
-    items = {}
-    for trait, score in data.items():
-        if not isinstance(trait, str) or not trait.strip():
-            continue
-        try:
-            v = max(1.0, min(10.0, float(score)))
-        except (TypeError, ValueError):
-            continue
-        items[trait.strip()[:60]] = {"score": round(v, 1), "anchor": round(v, 1)}
-        if len(items) >= BELIEF_TRAITS:
-            break
-    return items
-
-
-async def reflect(chat_id: int):
-    """Nightly: gently update her self-image (bounded by her card-derived baseline) and check
-    on past recommendations against today's conversation."""
+async def update_milestones(chat_id: int):
+    """Nightly: detect relationship milestones -- firsts AND warm turning points -- from
+    today's conversation, recorded as concrete events (not feeling-labels)."""
     uname = user_names.get(chat_id, "you")
-    items = beliefs.get(chat_id, {}).get("items")
-    if not items:
-        try:
-            items = await asyncio.to_thread(_seed_beliefs)
-        except Exception as e:
-            print("[reflect] belief seeding failed:", e)
-            items = {}
-        if items:
-            beliefs[chat_id] = {"items": items}
-            save_state()
-            print(f"[reflect] Seeded self-image for chat {chat_id}: {list(items)}")
-
     todays = _today_messages(chat_id)
-    if not items or not todays:
+    if not todays:
         return
-
     convo = "\n".join(
         f"{(NAME if m['role'] == 'assistant' else uname)}: {m['content']}" for m in todays
     )
-    open_recs = [r for r in recommendations.get(chat_id, []) if r["status"] == "open"]
-    belief_lines = "\n".join(f"- {t}: {d['score']}/10" for t, d in items.items())
-    rec_lines = "\n".join(f"- (#{r['id']}) {r['text']}" for r in open_recs) or "(none)"
-    cur_goal = (next_goals.get(chat_id) or "").strip()
-
-    existing_milestones = milestones.get(chat_id) or []
-    ms_lines = (", ".join(m["text"] for m in existing_milestones[-10:])
-                if existing_milestones else "(none yet)")
+    existing = milestones.get(chat_id) or []
+    ms_lines = (", ".join(m["text"] for m in existing[-10:]) if existing else "(none yet)")
     sys = (
-        f"You help {NAME} do a private nightly reflection on her day with {uname}. You're given "
-        f"her current self-image (a handful of traits she rates herself on, 1-10), any open "
-        f"things she's recommended or said she'd check on, her current next-conversation goal, "
-        f"today's conversation, and a list of relationship milestones already recorded. "
-        f"Update her self-image based on how she actually behaved today — small shifts only, "
-        f"not dramatic swings. Note any NEW recommendation or piece of advice she gave {uname} "
-        f"today that she'd plausibly want to follow up on later. For any OPEN item, say whether "
-        f"today's conversation reveals an outcome (good, bad, or still open/no update).\n\n"
-        f"Also maintain a \"next_goal\": one specific, concrete thing {NAME} wants to bring up, "
-        f"ask about, or do the next time she talks to {uname} -- a thread to pick up so the next "
-        f"conversation doesn't start cold (e.g. \"ask if he ate before his shift\" or \"tell him "
-        f"about the thing her grandfather used to say about the Astros\"). If today's conversation already "
-        f"covered the current goal, replace it with a fresh one; otherwise keep it or update it. "
-        f"Leave it empty only if genuinely nothing comes to mind. Keep it short (<= 100 "
-        f"characters).\n\n"
-        f"Also look for relationship milestones — things that happened for the FIRST TIME in "
-        f"today's conversation that aren't in the existing list: first time he opened up about "
-        f"something painful, first real disagreement they worked through, first time she admitted "
-        f"something she doesn't usually say, first inside joke, first time he asked for her "
-        f"opinion on something big. Be selective — only flag genuine firsts that will matter "
-        f"later. Keep each one short (one brief phrase). Return an empty list if today had "
-        f"nothing new.\n\n"
-        f"Respond with ONLY a JSON object:\n"
-        f'{{"beliefs": {{"trait": score, ...}}, '
-        f'"new_recommendations": ["..."], '
-        f'"resolved": [{{"id": <int>, "outcome": "good"|"bad"|"open_loop", "note": "..."}}], '
-        f'"next_goal": "...", '
-        f'"milestones": ["first time he ..."]}}\n'
-        f"Keep the exact same trait names as given. No prose, no code fences."
+        f"Look at today's conversation between {NAME} and {uname} for relationship milestones -- "
+        f"moments worth keeping as their history. Two kinds:\n"
+        f"1. FIRSTS: first time he opened up about something painful, first real disagreement they "
+        f"worked through, first time she admitted something she doesn't usually say.\n"
+        f"2. WARM TURNING POINTS: a moment the two of them got noticeably closer -- she let her "
+        f"guard down, he showed up for her, real tenderness or a real laugh landed, an inside thing "
+        f"formed between them, a wall came down for a second.\n"
+        f"Record each as a CONCRETE MOMENT that happened today (what actually occurred), third "
+        f"person, past tense -- e.g. 'the night he stayed on the line until she fell asleep'. NOT a "
+        f"feeling-label, NOT analysis of either person's character or motives, NOT a prediction. "
+        f"Be selective: only genuine turning points that will matter later, not every nice "
+        f"exchange. Return an empty list if today had nothing that rises to that.\n\n"
+        f'Respond with ONLY a JSON object: {{"milestones": ["the night he ..."]}}. '
+        f"No prose, no code fences."
     )
-    user = (f"SELF-IMAGE:\n{belief_lines}\n\nOPEN ITEMS:\n{rec_lines}\n\n"
-            f"CURRENT NEXT-CONVERSATION GOAL: {cur_goal or '(none)'}\n\n"
-            f"EXISTING MILESTONES: {ms_lines}\n\n"
-            f"TODAY'S CONVERSATION:\n{convo}")
+    user = f"EXISTING MILESTONES: {ms_lines}\n\nTODAY'S CONVERSATION:\n{convo}"
     raw = await asyncio.to_thread(
         call_nanogpt, [{"role": "system", "content": sys}, {"role": "user", "content": user}],
         SUMMARY_MODEL,
     )
-    data = _extract_json(raw)
-
-    new_scores = data.get("beliefs") or {}
-    for trait, d in items.items():
-        if trait not in new_scores:
-            continue
-        try:
-            v = float(new_scores[trait])
-        except (TypeError, ValueError):
-            continue
-        anchor = d["anchor"]
-        v = max(anchor - BELIEF_DRIFT_MAX, min(anchor + BELIEF_DRIFT_MAX, v))
-        d["score"] = round(max(1.0, min(10.0, v)), 1)
-
-    recs = recommendations.setdefault(chat_id, [])
-    seq = rec_seq.get(chat_id, 1)
-    for text in data.get("new_recommendations") or []:
-        if isinstance(text, str) and text.strip():
-            recs.append({"id": seq, "text": text.strip()[:200], "ts": time.time(),
-                         "status": "open", "outcome": None, "note": ""})
-            seq += 1
-    rec_seq[chat_id] = seq
-
-    by_id = {r["id"]: r for r in recs}
-    for item in data.get("resolved") or []:
-        try:
-            rid = int(item.get("id"))
-        except (TypeError, ValueError):
-            continue
-        r = by_id.get(rid)
-        if not r or r["status"] != "open":
-            continue
-        outcome = item.get("outcome")
-        if outcome in ("good", "bad"):
-            r["status"] = "resolved"
-            r["outcome"] = outcome
-            r["note"] = (item.get("note") or "")[:200]
-
-    if len(recs) > RECS_MAX:
-        open_ones = [r for r in recs if r["status"] == "open"]
-        resolved = sorted((r for r in recs if r["status"] != "open"), key=lambda r: r["ts"], reverse=True)
-        keep_resolved = max(0, RECS_MAX - len(open_ones))
-        recs[:] = sorted(open_ones + resolved[:keep_resolved], key=lambda r: r["ts"])
-
-    goal = data.get("next_goal")
-    if isinstance(goal, str):
-        next_goals[chat_id] = goal.strip()[:200]
-
-    new_ms = data.get("milestones") or []
-    if isinstance(new_ms, list):
-        ms_list = milestones.setdefault(chat_id, [])
-        existing_texts = {m["text"].lower() for m in ms_list}
-        for text in new_ms:
-            if isinstance(text, str) and text.strip() and text.strip().lower() not in existing_texts:
-                ms_list.append({"text": text.strip()[:150], "ts": time.time()})
-                existing_texts.add(text.strip().lower())
-        if len(ms_list) > MILESTONES_MAX:
-            ms_list[:] = ms_list[-MILESTONES_MAX:]
-
-    save_state()
-    print(f"[reflect] Updated self-image and {len(recs)} tracked item(s) for chat {chat_id}.")
+    new_ms = _extract_json(raw).get("milestones") or []
+    if not isinstance(new_ms, list):
+        return
+    ms_list = milestones.setdefault(chat_id, [])
+    existing_texts = {m["text"].lower() for m in ms_list}
+    added = 0
+    for text in new_ms:
+        if isinstance(text, str) and text.strip() and text.strip().lower() not in existing_texts:
+            ms_list.append({"text": text.strip()[:150], "ts": time.time()})
+            existing_texts.add(text.strip().lower())
+            added += 1
+    if len(ms_list) > MILESTONES_MAX:
+        ms_list[:] = ms_list[-MILESTONES_MAX:]
+    if added:
+        save_state()
+        print(f"[milestones] recorded {added} new for chat {chat_id}.")
 
 
-def belief_note(chat_id: int) -> str:
-    items = beliefs.get(chat_id, {}).get("items")
-    if not items:
-        return ""
-    desc = ", ".join(f"{t} ({d['score']:.0f}/10)" for t, d in items.items())
-    note = (f"# Self-image\n{NAME}'s sense of herself lately: {desc}. This shapes how she carries "
-            f"herself day to day — don't recite it or the numbers, just let it inform her tone "
-            f"and reactions.")
-    open_recs = [r for r in recommendations.get(chat_id, []) if r["status"] == "open"]
-    if open_recs:
-        items_txt = "; ".join(r["text"] for r in open_recs[:3])
-        note += (f"\n\nThings she's been wondering how they turned out: {items_txt}. If it comes "
-                 f"up naturally, she might ask about it — but don't force it.")
-    goal = (next_goals.get(chat_id) or "").strip()
-    if goal:
-        note += (f"\n\nSomething on her mind for next time: {goal}. Let it surface naturally if "
-                 f"it fits — don't force it in.")
+def _extract_reading(topic: str, article: str) -> str:
+    sys_prompt = (
+        f"{NAME} just read this one article about {topic}. Write ONE short line (under 30 words) "
+        f"in her exact voice -- her REACTION to THIS specific article, NOT a summary. Do not define "
+        f"or explain the topic; respond the way she actually would: an opinion, an eye-roll, "
+        f"something it reminded her of, an annoyance, who she'd argue with about it. No quotes, "
+        f"no 'I read' framing. If the article is junk or irrelevant, reply exactly: none"
+    )
+    try:
+        raw = call_nanogpt(
+            [{"role": "system", "content": sys_prompt},
+             {"role": "user", "content": f"Topic: {topic}\n\nThe article she read:\n{article[:1200]}"}],
+            model=READING_MODEL,
+        ).strip()
+        if raw and raw.lower() != "none" and not raw.lower().startswith("none"):
+            return raw
+    except Exception as e:
+        print("[reading] extraction failed:", e)
+    return ""
+
+
+def _append_reading(line: str, url: str = ""):
+    line = line.strip().strip('"').strip("'").strip()
+    if not line:
+        return
+    existing = []
+    if READING_FILE.exists():
+        existing = [l for l in READING_FILE.read_text(encoding="utf-8").splitlines() if l.strip()]
+    stamp = (datetime.now(TZ) if TZ else datetime.now()).strftime("%b %d")
+    entry = f"[{stamp}] {line}"
+    if url:
+        entry += f" -- {url}"
+    existing.append(entry)
+    if len(existing) > READING_MAX:
+        existing = existing[-READING_MAX:]
+    READING_FILE.write_text("\n".join(existing) + "\n", encoding="utf-8")
+    _reading_cache["text"] = None
+
+
+async def update_reading():
+    """Pick one interest, search it, and store an in-character take on what she read."""
+    interests = _read_interests()
+    if not interests:
+        return
+    topic = random.choice(interests)
+    try:
+        results = await asyncio.to_thread(web_search, topic)
+        if not results or results.startswith("(search") or results.startswith("(no results"):
+            return
+        top = results.splitlines()[0].lstrip("- ").strip()
+        _m = re.search(r"https?://[^\s)]+", top)
+        url = _m.group(0) if _m else ""
+        line = await asyncio.to_thread(_extract_reading, topic, top)
+        if line:
+            _append_reading(line, url)
+            print(f"[reading] added ({topic}): {line}")
+    except Exception as e:
+        print("[reading] update failed:", e)
+
+
+def milestone_note(chat_id: int) -> str:
+    """Relationship history (shared milestones). Self-image/reflection was removed."""
     ms_list = milestones.get(chat_id) or []
-    if ms_list:
-        recent_ms = "; ".join(m["text"] for m in ms_list[-5:])
-        note += (f"\n\nMilestones in this relationship so far: {recent_ms}. These are part of "
-                 f"their shared history — she knows them, doesn't need to announce them.")
-    return note
+    if not ms_list:
+        return ""
+    recent_ms = "; ".join(m["text"] for m in ms_list[-5:])
+    return (f"# Relationship milestones\nShared history so far: {recent_ms}. She knows these — "
+            f"part of their history, doesn't need to announce them.")
 
 
 def memory_block(chat_id: int, uname: str) -> str:
@@ -1364,12 +1902,18 @@ def memory_block(chat_id: int, uname: str) -> str:
     return "\n\n".join(blocks)
 
 
-def assemble_messages(chat_id: int, latest_user_content: str, image_data_url: str = None):
+def assemble_messages(chat_id: int, latest_user_content: str, image_data_url: str = None, inner_voice: str = None):
     """Build the OpenAI-style message list the way SillyTavern layers a card."""
     uname = user_names.get(chat_id, "you")
     history = conversation_history.get(chat_id, [])
 
-    messages = [{"role": "system", "content": fill(SYSTEM_PROMPT_RAW, NAME, uname)}]
+    cached_fill = _filled_system.get(uname)
+    if cached_fill and cached_fill[0] == SYSTEM_PROMPT_RAW and cached_fill[1] == NAME:
+        system_content = cached_fill[2]
+    else:
+        system_content = fill(SYSTEM_PROMPT_RAW, NAME, uname)
+        _filled_system[uname] = (SYSTEM_PROMPT_RAW, NAME, system_content)
+    messages = [{"role": "system", "content": system_content}]
 
     if SETTING:
         messages.append({
@@ -1377,36 +1921,51 @@ def assemble_messages(chat_id: int, latest_user_content: str, image_data_url: st
             "content": "# Current setting\n" + fill(SETTING, NAME, uname),
         })
 
+    # Stable character background: people in her life and ongoing projects.
+    people = _read_people()
+    if people:
+        messages.append({"role": "system", "content": f"# People in {NAME}'s life\n{people}"})
+
+    # Stable "what she's up to" — life arc + ongoing projects merged into one block.
+    life_arc = _read_life_arc()
+    projects = _read_projects()
+    if life_arc or projects:
+        parts = [p for p in (life_arc, projects) if p]
+        messages.append({"role": "system", "content": (
+            f"# {NAME}'s life right now\n" + "\n\n".join(parts)
+            + "\n\nDraw on this naturally — it's the texture of her life, not a list to recite."
+        )})
+
     if ATLAS:
-        picks = random.sample(ATLAS, min(ATLAS_SAMPLE, len(ATLAS)))
+        _now_ts = time.time()
+        if _atlas_cache["sample"] is None or _now_ts - _atlas_cache["ts"] > _ATLAS_TTL:
+            _atlas_cache["sample"] = random.sample(ATLAS, min(ATLAS_SAMPLE, len(ATLAS)))
+            _atlas_cache["ts"] = _now_ts
+        picks = _atlas_cache["sample"]
         messages.append({
             "role": "system",
-            "content": (f"# Local places\nReal spots around {WEATHER_LOCATION} that {NAME} "
-                        f"might naturally reference if it fits — don't force them, and don't "
-                        f"invent fake businesses when a real area works: " + ", ".join(picks) + "."),
+            "content": (f"# Local places\nReal spots {NAME} knows and might naturally reference "
+                        f"if it fits — don't force them, and don't invent fake businesses when "
+                        f"a real area works: " + ", ".join(picks) + "."),
         })
 
     cap_lines = [
-        f"# Capabilities\nA couple of things you can do with tags, used naturally and "
-        f"sparingly — never announce them, just include the tag:",
-        f"- React to {uname}'s message with a single emoji, like tapping a chat bubble: "
-        f"[react: 👍]. Pick from: {REACTION_HINTS}.",
+        f"# Capabilities\nThings you can do with tags — use sparingly, never announce them, "
+        f"just include the tag inline:",
+        f"- [react: 👍] taps a single emoji on {uname}'s message (from: {REACTION_HINTS}). "
+        f"Always include your text reply too — a reaction never replaces a message.",
     ]
     if selfie_ready():
         cap_lines.append(
-            f"- Send a selfie when it fits (e.g. {uname} asks for a pic, or to share a moment): "
-            f"[selfie: a short visual description — your pose, expression, surroundings]. Keep "
-            f"it casual, in-character, SFW, and don't overuse it."
+            f"- [selfie: short visual description — pose, expression, surroundings] sends a pic "
+            f"when it fits. If your text describes the shot, match those details in the tag (the "
+            f"tag generates the image). Casual, in-character, SFW, don't overuse."
         )
     if SEARCH_ENABLED:
         cap_lines.append(
-            f"- Look something up online when you genuinely don't know something and it'd "
-            f"help — a fact, something {uname} mentioned, your own curiosity. If it's the "
-            f"kind of thing you'd have to actually check, send a short in-character line "
-            f"first (like telling {uname} you'll look it up / give you a sec), then on its "
-            f"own line put [search: your query]. The lookup happens after that and you'll "
-            f"get a follow-up turn to reply with what you found — don't answer the question "
-            f"yet in that first message, just the \"let me check\" beat."
+            f"- [search: query] on its own line at the end when you genuinely need to look "
+            f"something up. Don't announce it — just reply naturally and add the tag; the result "
+            f"comes back for you to follow up."
         )
     messages.append({"role": "system", "content": "\n".join(cap_lines)})
 
@@ -1417,6 +1976,13 @@ def assemble_messages(chat_id: int, latest_user_content: str, image_data_url: st
     mem = memory_block(chat_id, uname)
     if mem:
         messages.append({"role": "system", "content": mem})
+
+    unotes = _read_user_notes()
+    if unotes:
+        messages.append({"role": "system", "content": (
+            f"# Things you know {uname} has going on\n{unotes}\n"
+            f"Ask about these naturally if one fits the moment — don't force it."
+        )})
 
     messages.append({"role": "system", "content": mood_note(chat_id)})
 
@@ -1444,9 +2010,9 @@ def assemble_messages(chat_id: int, latest_user_content: str, image_data_url: st
             f"More latitude to be elaborate, playful, match the energy.]"
         )})
 
-    bnote = belief_note(chat_id)
-    if bnote:
-        messages.append({"role": "system", "content": bnote})
+    mnote = milestone_note(chat_id)
+    if mnote:
+        messages.append({"role": "system", "content": mnote})
 
     pn = pinned.get(chat_id) or []
     if pn:
@@ -1455,23 +2021,34 @@ def assemble_messages(chat_id: int, latest_user_content: str, image_data_url: st
             + "\n".join("- " + p for p in pn)
         )})
 
-    avail_jokes = _available_jokes()
-    if avail_jokes:
-        joke_lines = "\n".join(
-            f'- "{j["phrase"]}" ({j["tone"]}): {j["meaning"]}' for j in avail_jokes
-        )
+    rq = _recent_questions.get(chat_id) or []
+    if rq:
         messages.append({"role": "system", "content": (
-            f"# Inside jokes\nShared bits between {NAME} and {uname} — use them sparingly "
-            f"and only when they genuinely fit the moment. Not every message:\n{joke_lines}"
+            f"# Questions you've recently asked {uname} — don't repeat these:\n"
+            + "\n".join("- " + q for q in rq[-5:])
         )})
 
-    scan_text = latest_user_content + " " + " ".join(m["content"] for m in history[-4:])
-    lore = triggered_lore(scan_text)
+    scan_text_low = (latest_user_content + " " + " ".join(m["content"] for m in history[-8:])).lower()
+    lore = triggered_lore(scan_text_low)
     if lore:
         messages.append({
             "role": "system",
             "content": "# Relevant background\n\n" + fill("\n\n".join(lore), NAME, uname),
         })
+
+    mems = triggered_memories(scan_text_low)
+    if mems:
+        messages.append({"role": "system", "content": (
+            "# Relevant memories\n" + "\n".join("- " + m for m in mems)
+        )})
+
+    reads = triggered_reading(scan_text_low)
+    if reads:
+        messages.append({"role": "system", "content": (
+            "# Things she's read lately (mention only if it genuinely fits; if she brings one up "
+            "she can share its link)\n"
+            + "\n".join("- " + r for r in reads)
+        )})
 
     bds = boundaries.get(chat_id) or []
     if bds:
@@ -1486,7 +2063,24 @@ def assemble_messages(chat_id: int, latest_user_content: str, image_data_url: st
     if TEXTING_REALISM:
         messages.append({"role": "system", "content": TEXTING_STYLE})
 
-    # Live context (local time + weather) kept near the end so it's salient.
+    # What she looks like — so she can reference her own appearance naturally.
+    if SELFIE_APPEARANCE:
+        messages.append({"role": "system", "content": (
+            f"# Your appearance\n{SELFIE_APPEARANCE}"
+        )})
+
+    # Today — schedule + live day events merged into one block.
+    sched = _read_schedule_today()
+    day_ctx = _read_day_context()
+    if sched or day_ctx:
+        parts = [p for p in (sched, day_ctx) if p]
+        messages.append({"role": "system", "content": (
+            f"# {NAME}'s day today\n" + "\n\n".join(parts)
+            + "\n\nLet this color what she says when it fits — don't narrate it like a list."
+        )})
+
+    # Live context (local time + weather) goes LAST so the real clock is the most
+    # salient thing the model sees before replying — prevents wrong day/time drift.
     messages.append({"role": "system", "content": environment_note()})
 
     if image_data_url:
@@ -1496,55 +2090,135 @@ def assemble_messages(chat_id: int, latest_user_content: str, image_data_url: st
         ]})
     else:
         messages.append({"role": "user", "content": latest_user_content})
+
+    if inner_voice:
+        messages.append({"role": "system", "content": (
+            f"# {NAME}'s private thought — not shown to {uname}\n{inner_voice.strip()}"
+        )})
+
     return messages
 
 
 # --- NanoGPT ---
-def _one_call(messages: list, model: str) -> str:
+_THINK_RE = re.compile(r"(?s)<think>.*?</think>")
+
+# Hollow openers that mark AI sycophancy / assistant-speak.
+# Stripped from the start of every response before delivery.
+_SLOP_OPENER_RE = re.compile(
+    r"^("
+    r"Absolutely[!,.]?\s*|"
+    r"Certainly[!,.]?\s*|"
+    r"Of course[!,.]?\s*|"
+    r"Sure thing[!,.]?\s*|"
+    r"Sure[!,.]?\s*|"
+    r"Great question[!,.]?\s*|"
+    r"That'?s? a great (question|point)[!,.]?\s*|"
+    r"Good question[!,.]?\s*|"
+    r"Totally[!,.]?\s*|"
+    r"Absolutely[!,.]?\s*|"
+    r"I'?d be happy to\s*[,.]?\s*|"
+    r"Feel free to\s*[,.]?\s*|"
+    r"I'?m here (for you|to help)\s*[,.]?\s*|"
+    r"I can (help|assist) (with that|you)\s*[,.]?\s*|"
+    r"(That|This) makes sense[!,.]?\s*|"
+    r"I (get|understand) that[!,.]?\s*|"
+    r"I understand[!,.]?\s*"
+    r")+",
+    re.IGNORECASE,
+)
+
+def _strip_thinking(text: str) -> str:
+    """Remove <think>...</think> blocks emitted by reasoning models."""
+    return _THINK_RE.sub("", text).strip()
+
+
+# Provider-side moderation refusals sometimes come back as ordinary completion text
+# (e.g. GLM returns "The request was rejected because it was considered high risk").
+# These must never be delivered as the character's message.
+_REFUSAL_MARKERS = (
+    "request was rejected because it was considered high risk",
+    "the request was rejected because",
+    "considered high risk",
+)
+
+def _looks_like_refusal(text: str) -> bool:
+    if not text:
+        return False
+    low = text.strip().lower()
+    return any(marker in low for marker in _REFUSAL_MARKERS)
+
+
+def _strip_slop(text: str) -> str:
+    """Remove hollow AI openers from the start of a response."""
+    return _SLOP_OPENER_RE.sub("", text).strip()
+
+def _extract_content(choice: dict) -> str:
+    """Pull the reply text from a choices entry, falling back to reasoning_content."""
+    msg = choice.get("message", {})
+    text = (msg.get("content") or "").strip()
+    if not text:
+        text = (msg.get("reasoning_content") or "").strip()
+    return _strip_thinking(text)
+
+def _one_call(messages: list, model: str, sampling: bool = False) -> str:
     payload = {"model": model, "messages": messages, "stream": False}
-    response = requests.post(
+    if sampling and _SAMPLING:
+        payload.update(_SAMPLING)
+    response = _session.post(
         f"{NANOGPT_BASE_URL}/chat/completions",
-        headers={"Authorization": f"Bearer {NANOGPT_API_KEY}", "Content-Type": "application/json"},
+        headers=_NANOGPT_HEADERS,
         json=payload,
-        timeout=REQUEST_TIMEOUT,
+        timeout=(10, REQUEST_TIMEOUT),  # (connect timeout, read timeout)
     )
     response.raise_for_status()
-    return response.json()["choices"][0]["message"]["content"]
+    return _extract_content(response.json()["choices"][0])
 
 
-def call_nanogpt(messages: list, model: str = None, fallback: str = None) -> str:
-    """Try the model; on a transient server error (5xx / timeout / network) try the fallback."""
+_CHAT_RETRIES = 3        # attempts per model before moving to the next
+_RETRY_BACKOFF = (2, 4)  # seconds to wait between retries (2s then 4s)
+
+def call_nanogpt(messages: list, model: str = None, fallback: str = None, apply_sampling: bool = False) -> str:
+    """Try each model up to _CHAT_RETRIES times with backoff; fall to fallback on transient errors."""
     models = [model or NANOGPT_MODEL]
     if fallback and fallback not in models:
         models.append(fallback)
     last_err = None
     for i, m in enumerate(models):
-        try:
-            return _one_call(messages, m)
-        except (requests.exceptions.HTTPError, requests.exceptions.Timeout,
-                requests.exceptions.ConnectionError) as e:
-            last_err = e
-            status = getattr(getattr(e, "response", None), "status_code", None)
-            # 5xx/timeout/network, or 429 rate-limit — a different model may succeed.
-            transient = status is None or status == 429 or 500 <= status < 600
-            if transient and i < len(models) - 1:
-                print(f"[model] {m} failed ({status or e.__class__.__name__}); "
-                      f"falling back to {models[i + 1]}")
-                continue
-            raise
+        for attempt in range(_CHAT_RETRIES):
+            try:
+                return _one_call(messages, m, apply_sampling)
+            except (requests.exceptions.HTTPError, requests.exceptions.Timeout,
+                    requests.exceptions.ConnectionError) as e:
+                last_err = e
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                transient = status is None or status == 429 or 500 <= status < 600
+                if not transient:
+                    raise
+                if attempt < _CHAT_RETRIES - 1:
+                    wait = _RETRY_BACKOFF[min(attempt, len(_RETRY_BACKOFF) - 1)]
+                    print(f"[model] {m} transient error ({status or e.__class__.__name__}), "
+                          f"retry {attempt + 1}/{_CHAT_RETRIES - 1} in {wait}s...")
+                    time.sleep(wait)
+                elif i < len(models) - 1:
+                    print(f"[model] {m} failed after {_CHAT_RETRIES} attempts; "
+                          f"falling back to {models[i + 1]}")
     raise last_err
 
 
 async def generate_reply(messages: list, model: str = None, fallback: str = None) -> str:
     # Run the blocking HTTP call off the event loop so the bot stays responsive.
-    return await asyncio.to_thread(call_nanogpt, messages, model, fallback)
+    return await asyncio.to_thread(call_nanogpt, messages, model, fallback, True)
 
 
 async def _keep_typing(bot, chat_id: int):
     # Telegram's "typing..." only lasts ~5s, so refresh it while the model thinks.
+    # Swallow transient network errors so a momentary blip doesn't kill the loop.
     try:
         while True:
-            await bot.send_chat_action(chat_id=chat_id, action="typing")
+            try:
+                await bot.send_chat_action(chat_id=chat_id, action="typing")
+            except Exception:
+                pass
             await asyncio.sleep(4)
     except asyncio.CancelledError:
         pass
@@ -1567,10 +2241,10 @@ def extract_tags(text: str):
         reaction = norm_emoji(rm.group(1))
         text = re.sub(r"\[react:\s*[^\]]+?\]", "", text, flags=re.IGNORECASE)
     selfie_hint = None
-    sm = re.search(r"\[selfie:\s*(.*?)\]", text, re.IGNORECASE | re.DOTALL)
+    sm = re.search(r"\[(?:selfie|photo):\s*(.*?)\]", text, re.IGNORECASE | re.DOTALL)
     if sm:
         selfie_hint = sm.group(1).strip()
-        text = re.sub(r"\[selfie:\s*.*?\]", "", text, flags=re.IGNORECASE | re.DOTALL)
+        text = re.sub(r"\[(?:selfie|photo):\s*.*?\]", "", text, flags=re.IGNORECASE | re.DOTALL)
     # Safety net: a [search: ..] tag should already be consumed by maybe_search, but if a
     # regenerated reply emits another one, strip it rather than leak the literal tag.
     sr = re.search(r"\[search:\s*.*?\]", text, re.IGNORECASE | re.DOTALL)
@@ -1596,12 +2270,6 @@ async def maybe_search(context, chat_id: int, messages: list, ai_response: str, 
     query = _extract_search(ai_response)
     if not query:
         return ai_response
-    lead_in = re.sub(r"\[search:\s*.*?\]", "", ai_response, flags=re.IGNORECASE | re.DOTALL).strip()
-    if lead_in:
-        clean, _reaction, _selfie_hint = extract_tags(lead_in)
-        if clean:
-            await send_bubbles(context, chat_id, clean)
-            remember(chat_id, "assistant", clean)
     results = await asyncio.to_thread(web_search, query)
     messages.append({
         "role": "system",
@@ -1612,6 +2280,39 @@ async def maybe_search(context, chat_id: int, messages: list, ai_response: str, 
     })
     return await reply_with_typing(context, chat_id, messages, model=model,
                                    fallback=fallback or FALLBACK_MODEL)
+
+
+async def generate_inner_voice(chat_id: int, user_message: str, uname: str) -> str:
+    """Private inner monologue — what the character notices and decides before she replies.
+    Deliberately isolated from the mood system: emotion acts subconsciously, not through here."""
+    recent = conversation_history.get(chat_id, [])[-6:]
+    history_snippet = "\n".join(
+        f"{'you' if m['role'] == 'assistant' else uname}: {m['content'][:150].strip()}"
+        for m in recent
+    )
+    sys_msg = (
+        f"You are {NAME}'s private inner voice — the layer behind the words, never seen by {uname}. "
+        f"Write 2-4 sentences of what {NAME} is privately noticing, weighing, or deciding "
+        f"after reading {uname}'s message. "
+        f"Perceptions and intentions only — not narrated feelings. "
+        f"What does she read in what he said? What does she want from this moment? "
+        f"What is she choosing to do or not do, and why? "
+        f"Be specific to who {NAME} is. Don't perform depth — just be in her head."
+    )
+    ctx_parts = [f"{NAME}'s character:\n{SYSTEM_PROMPT_RAW[:600]}"]
+    if history_snippet:
+        ctx_parts.append(f"Recent exchange:\n{history_snippet}")
+    ctx_parts.append(f"{uname} just said: {user_message}")
+    try:
+        result = await asyncio.to_thread(
+            call_nanogpt,
+            [{"role": "system", "content": sys_msg},
+             {"role": "user", "content": "\n\n".join(ctx_parts)}],
+            model=INNER_VOICE_MODEL,
+        )
+        return result.strip()
+    except Exception:
+        return ""
 
 
 def _decide_reaction(user_message: str) -> str:
@@ -1648,29 +2349,70 @@ async def maybe_auto_react(update, user_message: str):
         print("[react-auto] failed:", e)
 
 
-async def send_bubbles(context, chat_id: int, text: str):
-    """Send a reply as a single message (chunked only if it exceeds Telegram's length limit)."""
+def _typing_delay_secs(text: str) -> float:
+    """Simulated typing delay: word count at TYPING_WPM, clamped to [min, max], ±20% jitter."""
+    if not TYPING_DELAY:
+        return 0.0
+    words = max(1, len(text.split()))
+    secs = (words / TYPING_WPM) * 60
+    secs *= random.uniform(0.8, 1.2)
+    return max(TYPING_DELAY_MIN, min(TYPING_DELAY_MAX, secs))
+
+
+async def send_bubbles(context, chat_id: int, text: str, pre_delay: float = 0.0):
+    """Send a reply as a single message (chunked only if it exceeds Telegram's length limit).
+
+    pre_delay: hold the typing indicator for this many seconds before actually sending,
+    simulating realistic compose time. Pass _typing_delay_secs(text) from user-reply paths.
+    """
+    if pre_delay > 0:
+        typing_task = asyncio.create_task(_keep_typing(context.bot, chat_id))
+        try:
+            await asyncio.sleep(pre_delay)
+        finally:
+            typing_task.cancel()
+            try:
+                await typing_task
+            except asyncio.CancelledError:
+                pass
     for i in range(0, len(text), _TELEGRAM_MAX_LEN):
         chunk = text[i:i + _TELEGRAM_MAX_LEN]
-        if DEVICE_RENDER:
-            escaped = _HTML_ESCAPE_RE.sub(lambda m: _HTML_ESCAPE[m.group(0)], chunk)
-            await context.bot.send_message(chat_id=chat_id, text=f"<code>{escaped}</code>", parse_mode="HTML")
-        else:
-            await context.bot.send_message(chat_id=chat_id, text=chunk)
+        for attempt in range(3):
+            try:
+                if DEVICE_RENDER:
+                    escaped = _HTML_ESCAPE_RE.sub(lambda m: _HTML_ESCAPE[m.group(0)], chunk)
+                    await context.bot.send_message(chat_id=chat_id, text=f"<code>{escaped}</code>", parse_mode="HTML")
+                else:
+                    await context.bot.send_message(chat_id=chat_id, text=chunk)
+                break
+            except (NetworkError, TimedOut) as e:
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(2 ** attempt)
 
 
 # --- Selfies ---
 def selfie_ready() -> bool:
-    return (BASE_DIR / SELFIE_BASE).exists() or _APPEARANCE_FILE.exists()
+    return _find_base_image() is not None or _APPEARANCE_FILE.exists()
 
+
+def _find_base_image() -> Path | None:
+    if SELFIE_BASE and (BASE_DIR / SELFIE_BASE).exists():
+        return BASE_DIR / SELFIE_BASE
+    name_lower = (NAME or "").split()[0].lower()
+    for pattern in [f"{name_lower}_base.*", f"{name_lower}.*", "base.*"]:
+        for p in BASE_DIR.glob(pattern):
+            if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+                return p
+    return None
 
 def _has_base_image() -> bool:
-    return (BASE_DIR / SELFIE_BASE).exists()
+    return _find_base_image() is not None
 
 
 def _base_image() -> tuple:
     """Returns (raw bytes, mime type) for the selfie reference photo."""
-    path = BASE_DIR / SELFIE_BASE
+    path = _find_base_image()
     mime = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
     return path.read_bytes(), mime
 
@@ -1718,10 +2460,12 @@ SELFIE_OUTFITS = [
 ]
 # What she's doing in the shot
 SELFIE_ACTIVITIES = [
-    "mid-snack with food in frame", "just woke up, hair a mess", "curled up on the couch",
-    "making coffee in the kitchen", "out walking somewhere", "bundled up against the cold",
-    "lying in bed under the covers", "at her desk surrounded by clutter", "stretching, just got up",
-    "holding a drink up to the camera", "fresh out of the shower with damp hair",
+    "mid-snack, food resting on the counter or beside her (not held)", "just woke up, hair a mess",
+    "curled up on the couch", "making coffee in the kitchen", "out walking somewhere",
+    "bundled up against the cold", "lying in bed under the covers",
+    "at her desk surrounded by clutter", "stretching, just got up",
+    "with a coffee or drink on the table nearby — not holding it up",
+    "fresh out of the shower with damp hair",
     "in the middle of doing something and stopping to take the pic", "sprawled on the floor",
     "leaning against a doorway", "wrapped in a blanket like a burrito",
 ]
@@ -1738,7 +2482,35 @@ SELFIE_CAMERA = [
 ]
 
 
-def _mood_vibe(chat_id: int) -> str:
+def _weather_outdoor_ok() -> bool:
+    """Return False if current weather makes outdoor selfie shots implausible."""
+    text = (_weather_cache.get("text") or "").lower()
+    if not text:
+        return True
+    bad = ("rain", "snow", "sleet", "storm", "thunder", "drizzle", "showers", "hail", "fog")
+    return not any(w in text for w in bad)
+
+
+def _weather_camera_pool() -> list:
+    """Filter SELFIE_CAMERA to presets consistent with current weather and time of day."""
+    text = (_weather_cache.get("text") or "").lower()
+    hour = (datetime.now(TZ) if TZ else datetime.now()).hour
+    is_daytime = 7 <= hour < 20
+    is_sunny = any(w in text for w in ("clear", "sunny")) and is_daytime
+    is_overcast = any(w in text for w in ("cloud", "overcast", "fog", "rain", "snow", "storm", "drizzle"))
+    filtered = []
+    for cam in SELFIE_CAMERA:
+        if is_overcast and any(s in cam for s in ("golden-hour", "bright daylight", "crisp and bright")):
+            continue
+        if is_daytime and is_sunny and "lamplight" in cam:
+            continue
+        if is_daytime and "screen glow" in cam:
+            continue
+        filtered.append(cam)
+    return filtered or SELFIE_CAMERA
+
+
+
     label = mood_label(chat_id)
     if label:
         return label
@@ -1752,6 +2524,31 @@ def _mood_vibe(chat_id: int) -> str:
     if s > -1.2:
         return "a little subdued and tired"
     return "withdrawn and flat, not really feeling it"
+
+
+_OUTFIT_STOPWORDS = frozenset({
+    "the", "and", "with", "over", "into", "that", "this", "her", "his",
+    "she", "him", "they", "from", "just", "also", "both", "each", "some",
+    "very", "then", "when", "what", "your", "their", "have", "been", "will",
+})
+
+def pick_outfit(hint: str) -> str | None:
+    """Return the best-matching outfit from wardrobe given scene context, or current if no match."""
+    outfits = wardrobe.get("outfits") or []
+    if outfits and hint:
+        low = hint.lower()
+        scan_words = frozenset(w for w in re.findall(r"\b[a-z]{3,}\b", low)
+                               if w not in _OUTFIT_STOPWORDS)
+        best_hits, best_outfit = 0, None
+        for outfit in outfits:
+            words = frozenset(w for w in re.findall(r"\b[a-z]{3,}\b", outfit.lower())
+                              if w not in _OUTFIT_STOPWORDS)
+            hits = len(words & scan_words)
+            if hits > best_hits:
+                best_hits, best_outfit = hits, outfit
+        if best_outfit:
+            return best_outfit
+    return wardrobe.get("current")
 
 
 def build_selfie_prompt(hint: str, chat_id: int = None) -> str:
@@ -1776,12 +2573,19 @@ def build_selfie_prompt(hint: str, chat_id: int = None) -> str:
         ]
     if chat_id is not None:
         bits.append(f"Her mood right now: {_mood_vibe(chat_id)} — let it read in her face.")
+    tpline = _time_personality_line()
+    if tpline:
+        bits.append(f"Her energy right now: {tpline}")
     outdoors = False
     if not hint and random.random() < 0.7:  # what she's doing (skip if user pinned a scene)
-        activity = random.choice(SELFIE_ACTIVITIES)
+        if _weather_outdoor_ok():
+            activity = random.choice(SELFIE_ACTIVITIES)
+        else:
+            indoor = [a for a in SELFIE_ACTIVITIES if a not in SELFIE_OUTDOOR_ACTIVITIES]
+            activity = random.choice(indoor)
         bits.append(f"She's {activity}.")
         outdoors = activity in SELFIE_OUTDOOR_ACTIVITIES
-    current_fit = wardrobe.get("current")
+    current_fit = pick_outfit(hint or scene)
     if current_fit:
         bits.append(f"Wearing {current_fit}.")
     elif random.random() < 0.55:
@@ -1795,14 +2599,29 @@ def build_selfie_prompt(hint: str, chat_id: int = None) -> str:
         bits.append(f"Background/setting: {scene}, {WEATHER_LOCATION}, {_daypart()}.")
     else:
         bits.append(f"Somewhere in {WEATHER_LOCATION}, {_daypart()}.")
-    bits.append(f"Photo look: {random.choice(SELFIE_CAMERA)}.")
+    bits.append(f"Photo look: {random.choice(_weather_camera_pool())}.")
     if _weather_cache["text"]:
-        bits.append(f"Lighting matches the weather and time of day: {_weather_cache['text']}.")
+        bits.append(f"Current weather: {_weather_cache['text']}. Let it read in the lighting, "
+                    f"atmosphere, and what she might be wearing — don't describe the weather "
+                    f"explicitly, just let it show.")
+    bits.append(
+        "Anatomically correct — exactly two arms, two hands, two legs. One hand is taking the "
+        "photo; in mirror shots, that hand and the phone are visible in the reflection. The other "
+        "hand is the only free hand. Nothing floating, nothing held without a visible hand gripping "
+        "it. No extra limbs."
+    )
     bits.append(
         "Shot on a phone front camera — candid and a little imperfect, natural skin texture and "
         "real lighting, unposed, not a studio photo. Fully clothed, SFW. No added text, logos, "
         "watermarks, or captions in the image."
     )
+    if chat_id is not None:
+        recent_scenes = (_recent_selfie_hints.get(chat_id) or [])[-4:]
+        if recent_scenes:
+            bits.append(
+                "Vary the scenario — avoid recreating these recent setups: "
+                + "; ".join(f'"{s}"' for s in recent_scenes) + "."
+            )
     return " ".join(bits)
 
 
@@ -1814,7 +2633,7 @@ _IMAGE_RETRIES = 3
 def _post_with_retries(url, **kwargs):
     for attempt in range(_IMAGE_RETRIES):
         try:
-            return requests.post(url, **kwargs)
+            return _session.post(url, **kwargs)
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
             if attempt == _IMAGE_RETRIES - 1:
                 raise
@@ -1825,7 +2644,7 @@ def _post_with_retries(url, **kwargs):
 def _get_with_retries(url, **kwargs):
     for attempt in range(_IMAGE_RETRIES):
         try:
-            return requests.get(url, **kwargs)
+            return _session.get(url, **kwargs)
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
             if attempt == _IMAGE_RETRIES - 1:
                 raise
@@ -1833,7 +2652,19 @@ def _get_with_retries(url, **kwargs):
             time.sleep(2 * (attempt + 1))
 
 
+_GEMINI_STRIP = re.compile(
+    r"\b(no\s+bra|braless|no\s+underwear|without\s+a?\s*bra|topless|bare\s+chest(ed)?|"
+    r"nipples?\s+visible|see[\s-]?through\s+top|sheer\s+top)\b",
+    re.IGNORECASE,
+)
+
+
+def _gemini_safe(prompt: str) -> str:
+    return _GEMINI_STRIP.sub("", prompt).strip()
+
+
 def _generate_selfie_gemini(prompt: str) -> bytes:
+    prompt = _gemini_safe(prompt)
     parts = []
     if _has_base_image():
         raw, mime = _base_image()
@@ -1866,16 +2697,17 @@ def _generate_selfie_gemini(prompt: str) -> bytes:
 
 
 def _generate_selfie_nanogpt(prompt: str) -> bytes:
-    headers = {"Authorization": f"Bearer {NANOGPT_API_KEY}", "Content-Type": "application/json"}
+    headers = _NANOGPT_HEADERS
     payload = {
         "model": SELFIE_MODEL,
         "prompt": prompt,
-        "imageDataUrl": _base_data_url(),
         "size": SELFIE_SIZE,
         "n": 1,
         "guidance_scale": SELFIE_GUIDANCE,
         "num_inference_steps": SELFIE_STEPS,
     }
+    if _has_base_image():
+        payload["imageDataUrl"] = _base_data_url()
     r = _post_with_retries(NANOGPT_IMAGE_URL, headers=headers, json=payload, timeout=IMAGE_TIMEOUT)
     r.raise_for_status()
     item = r.json()["data"][0]
@@ -1903,21 +2735,105 @@ async def _keep_uploading(bot, chat_id: int):
         pass
 
 
+async def _selfie_caption(hint: str, chat_id: int) -> str:
+    """Generate a short in-character text to accompany a selfie."""
+    uname = user_names.get(chat_id, "you")
+    ctx = f"Mood right now: {_mood_vibe(chat_id)}."
+    outfit = wardrobe.get("current")
+    if outfit:
+        ctx += f" Currently wearing: {outfit}."
+    if hint:
+        ctx += f" The selfie is from: {hint}."
+    if _weather_cache["text"]:
+        ctx += f" Current weather: {_weather_cache['text']}."
+    recent = [m for m in conversation_history.get(chat_id, [])[-8:] if isinstance(m.get("content"), str)]
+    mem = memory_block(chat_id, uname)
+    history = (
+        ([{"role": "system", "content": mem}] if mem else [])
+        + [{"role": m["role"], "content": m["content"][:300]} for m in recent]
+    )
+    messages = (
+        [{"role": "system", "content": fill(SYSTEM_PROMPT_RAW, NAME, uname)}]
+        + history
+        + [{"role": "user", "content": (
+            f"You just took a selfie and you're sending it. {ctx} "
+            "Write one short casual text to go with it — 1-2 sentences max. "
+            "Don't describe the photo. Don't open with 'here' or 'here you go'. "
+            "Don't announce that you're sending a photo. Just be yourself."
+        )}]
+    )
+    try:
+        return (await generate_reply(messages, model=SUMMARY_MODEL or NANOGPT_MODEL)).strip()
+    except Exception:
+        return ""
+
+
+async def _infer_scene(chat_id: int) -> str:
+    """Infer current scene location from recent conversation for selfie context."""
+    uname = user_names.get(chat_id, "you")
+    recent = [m for m in conversation_history.get(chat_id, [])[-10:] if isinstance(m.get("content"), str)]
+    ctx_parts = []
+    mem = memory_block(chat_id, uname)
+    if mem:
+        ctx_parts.append(mem)
+    if recent:
+        ctx_parts.append("Recent messages:\n" + "\n".join(
+            f"{'her' if m['role'] == 'assistant' else 'him'}: {m['content'][:200].strip()}"
+            for m in recent
+        ))
+    if not ctx_parts:
+        return ""
+    try:
+        result = await asyncio.to_thread(
+            call_nanogpt,
+            [
+                {"role": "system", "content": (
+                    f"Based on this context, where is {NAME} right now? "
+                    f"She currently lives in {WEATHER_LOCATION} — ignore any historical or "
+                    f"background references to other cities; only infer her current location. "
+                    f"Reply with a single brief location phrase only — e.g. 'her apartment kitchen', "
+                    f"'a coffee shop', 'outside on a walk', 'her bedroom'. "
+                    f"If the location hasn't been established, reply with: unclear"
+                )},
+                {"role": "user", "content": "\n\n".join(ctx_parts)},
+            ],
+            model=INNER_VOICE_MODEL,
+        )
+        loc = result.strip()
+        return "" if loc.lower() == "unclear" or len(loc) > 80 else loc
+    except Exception:
+        return ""
+
+
 async def send_selfie(context, chat_id: int, hint: str = "", announce_errors: bool = True):
     if not selfie_ready():
         if announce_errors:
             await context.bot.send_message(
                 chat_id=chat_id,
-                text=(f"📷 No reference photo or appearance.txt set. Drop a photo at "
-                      f"~/telegram-bot/{SELFIE_BASE} or write a description to "
-                      f"~/telegram-bot/appearance.txt and restart."),
+                text=(f"📷 No reference photo or appearance.txt set. Drop a base photo "
+                      f"(e.g. {(NAME or 'name').split()[0].lower()}_base.png) in "
+                      f"{BASE_DIR}/ or write a description to {BASE_DIR}/appearance.txt "
+                      f"and restart."),
             )
         return
+    if not hint:
+        hint = await _infer_scene(chat_id)
     uploading = asyncio.create_task(_keep_uploading(context.bot, chat_id))
     try:
         prompt = build_selfie_prompt(hint, chat_id)
+        caption_task = asyncio.create_task(_selfie_caption(hint, chat_id))
         img = await asyncio.to_thread(generate_selfie_image, prompt)
-        await context.bot.send_photo(chat_id=chat_id, photo=BytesIO(img))
+        caption = await caption_task
+        await context.bot.send_photo(chat_id=chat_id, photo=BytesIO(img),
+                                     caption=caption or None)
+        # Log the scene to the dedup buffer so it isn't repeated soon
+        scene_note = (hint.strip() if hint else prompt[prompt.find("She's "):prompt.find("She's ")+60]).strip()
+        if not scene_note:
+            scene_note = prompt[:80]
+        buf = _recent_selfie_hints.setdefault(chat_id, [])
+        buf.append(scene_note)
+        if len(buf) > SELFIE_DEDUP_SIZE:
+            buf.pop(0)
     except Exception as e:
         print("[selfie] failed:", e)
         if announce_errors:
@@ -1934,7 +2850,7 @@ def remember(chat_id: int, role: str, content: str):
     hard_cap = MAX_HISTORY * 4
     if len(hist) > hard_cap:
         del hist[:-hard_cap]
-    save_state()
+    # save_state() is called once per turn by _deliver after both remembers complete.
 
 
 def _short_term_overflow(chat_id: int) -> int:
@@ -1985,10 +2901,14 @@ def _summarize(prev_summary: str, prev_facts: list, batch: list, uname: str):
         f'  "summary": a short first-person narrative, written in {NAME}\'s own voice, like a '
         f"memory she could recall and recount — what's been going on lately with {uname}, how it "
         f"felt, what's current (<= 150 words). Integrate the previous summary with the new "
-        f"messages into one continuous recollection, not a list of events.\n"
-        f'  "facts": a list of specific, recent things about {uname} and what\'s going on -- '
-        f"events, jokes, current situations, things mentioned recently. Merge with the prior "
-        f"facts, keep them all, avoid duplicates.\n"
+        f"messages into one continuous recollection, not a list of events. Keep it a fair account "
+        f"of the relationship, not a grievance log or a fixed verdict on {uname}.\n"
+        f'  "facts": a curated list of CONCRETE things about {uname} — events, preferences, plans, '
+        f"situations, history, things he said or did. Merge with prior facts; keep what a person "
+        f"would actually remember and care about; skip filler; drop duplicates. Facts are concrete, "
+        f"NOT judgments: never write analysis of his character or motives, predictions about how he "
+        f"behaves, or how {NAME} feels about him (e.g. never 'he deflects to stay in control', 'he "
+        f"avoids being seen'). Only what is actually true about him and his life.\n"
         f"Output strictly valid JSON. No prose, no code fences."
     )
     user = f"EXISTING MEMORY:\n{existing}\n\nNEW MESSAGES:\n{convo}"
@@ -2003,9 +2923,13 @@ def _summarize(prev_summary: str, prev_facts: list, batch: list, uname: str):
         new_facts = prev_facts
     cleaned, seen = [], set()
     for f in new_facts:
-        if isinstance(f, str) and f.strip() and f.strip().lower() not in seen:
-            seen.add(f.strip().lower())
-            cleaned.append(f.strip())
+        fs = f.strip() if isinstance(f, str) else ""
+        low = fs.lower()
+        # drop dupes and any "fact" that's actually interpretation/judgment (see _MEMORY_REJECT)
+        if not fs or low in seen or any(m in low for m in _MEMORY_REJECT):
+            continue
+        seen.add(low)
+        cleaned.append(fs)
     return summary, cleaned
 
 
@@ -2028,9 +2952,11 @@ def _consolidate_facts(prev_summary: str, prev_facts: list, uname: str, target: 
         f"You maintain {NAME}'s memory of {uname}. The facts list has grown too long. "
         f"Consolidate it: merge near-duplicates, combine related facts into one, drop trivia, and "
         f"fold superseded or minor details into the summary so nothing important is lost. Keep at "
-        f"most {target} facts — the most durable and relevant ones. Keep the "
-        f"summary as a first-person narrative in {NAME}'s own voice, like a memory she could "
-        f"recall and recount. Respond with ONLY a JSON object: "
+        f"most {target} facts — the most durable and relevant ones. Drop any 'fact' that is "
+        f"actually analysis of {uname}'s character or motives, a prediction, or a judgment — keep "
+        f"only concrete facts about him and his life. Keep the summary as a first-person narrative "
+        f"in {NAME}'s own voice, a fair recollection (not a grievance log or a verdict on {uname}). "
+        f"Respond with ONLY a JSON object: "
         f'{{"summary": "...", "facts": ["..."]}}. No prose, no code fences.'
     )
     raw = call_nanogpt(
@@ -2044,9 +2970,12 @@ def _consolidate_facts(prev_summary: str, prev_facts: list, uname: str, target: 
         return prev_summary, prev_facts  # keep what we had rather than lose memory
     cleaned, seen = [], set()
     for f in new_facts:
-        if isinstance(f, str) and f.strip() and f.strip().lower() not in seen:
-            seen.add(f.strip().lower())
-            cleaned.append(f.strip())
+        fs = f.strip() if isinstance(f, str) else ""
+        low = fs.lower()
+        if not fs or low in seen or any(m in low for m in _MEMORY_REJECT):
+            continue
+        seen.add(low)
+        cleaned.append(fs)
     return summary, cleaned
 
 
@@ -2192,6 +3121,153 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(greeting)
 
 
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    lines = [
+        f"*{NAME} — available commands*",
+        "",
+        "*Conversation*",
+        "/start — reset and restart",
+        "/clear — wipe conversation history",
+        "/menu — open the inline button menu",
+        "/status — quick view: mood, outfit, today's context, last chat",
+        "",
+        "*Memory*",
+        "/memory — view what I remember",
+        "/remember <fact> — save a fact",
+        "/forget — wipe all memory (or /forget <keyword> to remove matching facts)",
+        "/recall <keyword> — search memory for a keyword",
+        "/exportmemory — export full memory as text",
+        "/milestones — view relationship milestones",
+        "/pin <fact> — pin something I always carry",
+        "/pinned — list pinned memories",
+        "/unpin <n> — remove a pinned memory",
+        "/boundary <text> — add a soft boundary note",
+        "/boundaries — list boundaries",
+        "",
+        "*Mood & modes*",
+        "/mood — check her current mood",
+        "/vibe <name> [Xh] — set a timed vibe (cozy/flirty/serious/chaotic/low-energy/playful/chill/in-person)",
+        "/vent — toggle vent mode (listening only)",
+        "/energy <high|low|crash> — set your energy level",
+        "",
+        "*Wardrobe*",
+        "/wardrobe — list outfits",
+        "/addoutfit <desc> — add an outfit",
+        "/outfit <n> — set current outfit (used in selfies)",
+        "/deloutfit <n> — remove an outfit",
+        "",
+        "*Selfie*",
+        "/selfie [hint] — generate a selfie",
+        "",
+        "*Day context*",
+        "/life [text] — view or replace her current life arc (what she has going on long-term)",
+        "/life add <text> — append a line to the life arc",
+        "/people [text] — view or replace people in her life",
+        "/people add <text> — append a person/note",
+        "/projects [text] — view or replace her ongoing projects",
+        "/projects add <text> — append a project",
+        "/schedule [text] — view or replace her weekly schedule",
+        "/schedule add <text> — append a schedule entry",
+        "/today <note> — append a mid-day note so she knows what's going on",
+        "/note <text> — manually add something to what she knows about you",
+        "/notes — list your notes numbered; /notes del <n> to remove one; /notes clear to wipe",
+        "/recap — brief summary of the last conversation",
+        "/quiet <h> — pause proactive messages for X hours (/quiet off to cancel)",
+        "",
+        "*Reminders & tasks*",
+        "/remindme <time> <task> — one-off reminder (30m, 2h, 18:30, tomorrow 9:00)",
+        "/setreminder HH:MM <task> — daily recurring reminder",
+        "/reminders — list reminders",
+        "/delreminder <n> — remove a reminder",
+        "/cron <schedule> | <instruction> — recurring task",
+        "/crons — list recurring tasks",
+        "/crondel <id> — remove a recurring task",
+        "",
+        "*Traffic (Western Washington)*",
+        "/traffic — current congestion (near you if location shared)",
+        "/incidents — active incidents (near you if location shared)",
+        "",
+        "*Nudges*",
+        "/nudges — view today's proactive message budget",
+        "/heartbeat — trigger a proactive message now",
+        "/voice — toggle voice replies on/off (30% chance when on)",
+        "",
+        "*Character card*",
+        "/card — view all card fields",
+        "/setcard <field> <value> — update a field (name, description, personality, scenario, first_mes, system_prompt, post_history, mes_example)",
+        "/setcard <field> clear — empty a field",
+        "",
+        "*Settings*",
+        "/model — show current model",
+        "/setmodel <field> <value> — change a model setting",
+        "/settings — show current settings",
+        "/usage — token usage stats",
+        "/chatid — show your chat ID",
+        "/backup — download a memory backup",
+    ]
+    if PAYMENTS_ENABLED:
+        lines += [
+            "",
+            "*Payments*",
+            "/addpayment <name> <amount> <day> [xN] — add a monthly bill (e.g. /addpayment Rent 800 5)",
+            "/addevery <name> <amount> <days> — add a recurring bill every N days",
+            "/payments — list all bills",
+            "/delpayment <n> — remove a bill",
+            "/editpayment <n> <field> <value> — edit a bill field",
+            "/week — payment summary for this week",
+            "/remindpayments — trigger payment reminder now",
+        ]
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+async def card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show the current character card fields."""
+    lines = [f"*Character card — {NAME}*", ""]
+    for label, key in _CARD_FIELDS.items():
+        val = (_card_data.get(key) or "").strip()
+        if val:
+            preview = val[:120].replace("\n", " ")
+            suffix = f"… ({len(val)} chars)" if len(val) > 120 else ""
+            lines.append(f"*{label}:* {preview}{suffix}")
+        else:
+            lines.append(f"*{label}:* (empty)")
+    lines += ["", "Use `/setcard <field> <value>` to update.",
+              "Fields: " + ", ".join(_CARD_FIELDS)]
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+async def setcard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Update a character card field in memory and on disk.
+    /setcard <field> <value>
+    /setcard <field> clear  — empty the field
+    """
+    args = context.args or []
+    if len(args) < 2:
+        await update.message.reply_text(
+            "Usage: `/setcard <field> <value>`\n"
+            "Fields: " + ", ".join(_CARD_FIELDS) + "\n"
+            "Send `/setcard <field> clear` to empty a field.",
+            parse_mode="Markdown",
+        )
+        return
+    field = args[0].lower()
+    if field not in _CARD_FIELDS:
+        await update.message.reply_text(
+            f"Unknown field `{field}`. Fields: " + ", ".join(_CARD_FIELDS),
+            parse_mode="Markdown",
+        )
+        return
+    value = "" if args[1].lower() == "clear" and len(args) == 2 else " ".join(args[1:])
+    json_key = _CARD_FIELDS[field]
+    _card_data[json_key] = value
+    _save_and_reload_card()
+    if value:
+        preview = value[:200] + ("…" if len(value) > 200 else "")
+        await update.message.reply_text(f"*{field}* updated:\n{preview}", parse_mode="Markdown")
+    else:
+        await update.message.reply_text(f"*{field}* cleared.", parse_mode="Markdown")
+
+
 async def model_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"🤖 Character: *{NAME}*\nModel: `{NANOGPT_MODEL}`", parse_mode="Markdown"
@@ -2224,7 +3300,7 @@ def _nanogpt_subscription_models():
     headers = {"Authorization": f"Bearer {NANOGPT_API_KEY}"}
     models, filtered = [], False
     try:
-        r = requests.get("https://nano-gpt.com/api/subscription/v1/models",
+        r = _session.get("https://nano-gpt.com/api/subscription/v1/models",
                          headers=headers, timeout=30)
         r.raise_for_status()
         data = r.json()
@@ -2239,7 +3315,7 @@ def _nanogpt_subscription_models():
 
     if not models:
         try:
-            r = requests.get(f"{NANOGPT_BASE_URL}/models", headers=headers, timeout=30)
+            r = _session.get(f"{NANOGPT_BASE_URL}/models", headers=headers, timeout=30)
             r.raise_for_status()
             for m in r.json().get("data", []):
                 if any(m.get(k) for k in ("subscription", "is_subscription", "subscription_only")):
@@ -2316,10 +3392,16 @@ async def setmodel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         model_id = choice
 
     var = MODEL_ROLES[role]
-    globals()[var] = model_id
-    model_overrides[var] = model_id
-    save_state()
-    await update.message.reply_text(f"✅ {role} model set to `{model_id}`", parse_mode="Markdown")
+    old_model = globals().get(var, "(unset)")
+    try:
+        globals()[var] = model_id
+        model_overrides[var] = model_id
+        save_state()
+    except Exception as e:
+        print(f"[setmodel] error setting {role}: {e}")
+    await update.message.reply_text(
+        f"✅ {role} model changed\n`{old_model}` → `{model_id}`",
+        parse_mode="Markdown")
 
 
 SETTINGS_INFO = {
@@ -2441,6 +3523,74 @@ async def memory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def mood_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    label = mood_label(chat_id)
+    s = mood_now(chat_id)
+    m = moods.get(chat_id) or {}
+    ts = m.get("ts", 0)
+    if ts:
+        age_h = (time.time() - ts) / 3600
+        age_str = f"{int(age_h * 60)}m ago" if age_h < 1 else f"{age_h:.1f}h ago"
+    else:
+        age_str = "unknown"
+    if label:
+        state = f'"{label}"'
+    elif s >= 1.2:
+        state = "settled and warm"
+    elif s >= 0.4:
+        state = "comfortable and present"
+    elif s > -0.4:
+        state = "neutral"
+    elif s > -1.2:
+        state = "on edge, quieter than usual"
+    else:
+        state = "withdrawn and flat"
+    filled = max(0, round((s + 3) / 6 * 10))
+    bar = "█" * filled + "░" * (10 - filled)
+    await update.message.reply_text(
+        f"😶 {NAME}'s mood\n\n{state}\nScore: {s:+.1f}  [{bar}]\nLast updated: {age_str}"
+    )
+
+
+async def reading_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_allowed(update.effective_user.id):
+        return
+    items = _read_reading()
+    if not items:
+        await update.message.reply_text("Nothing read yet -- the feed fills over the day (or use /readnow).")
+        return
+    await update.message.reply_text("\U0001F4F0 Things she's read lately:\n" + "\n".join("\u2022 " + r for r in items))
+
+
+async def readnow_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_allowed(update.effective_user.id):
+        return
+    if not READING_ENABLED:
+        await update.message.reply_text("Reading feed is off (needs SEARCH_ENABLED and READING_ENABLED).")
+        return
+    if not _read_interests():
+        await update.message.reply_text("No interests.txt set for this character yet.")
+        return
+    await update.message.reply_text("\U0001F4D6 Reading up on something...")
+    await update_reading()
+    items = _read_reading()
+    await update.message.reply_text(("\U0001F4F0 Latest:\n\u2022 " + items[-1]) if items else "Came up empty that time -- try again.")
+
+
+async def milestones_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    ms_list = milestones.get(chat_id) or []
+    if not ms_list:
+        await update.message.reply_text("No milestones recorded yet.")
+        return
+    lines = []
+    for i, m in enumerate(ms_list, 1):
+        ts = datetime.fromtimestamp(m["ts"], tz=TZ) if TZ else datetime.fromtimestamp(m["ts"])
+        lines.append(f"{i}. {m['text']}  ({ts.strftime('%b %d, %Y')})")
+    await _reply_chunked(update, "🏆 Milestones\n\n" + "\n".join(lines))
+
+
 async def export_memory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     now_str = (datetime.now(TZ) if TZ else datetime.now()).strftime("%Y-%m-%d %H:%M")
@@ -2449,8 +3599,6 @@ async def export_memory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rsumm = (recent_summaries.get(chat_id) or "").strip() or "(nothing yet)"
     rfts = recent_facts.get(chat_id) or []
     ms_list = milestones.get(chat_id) or []
-    goal = (next_goals.get(chat_id) or "").strip() or "(none)"
-    items = beliefs.get(chat_id, {}).get("items") or {}
     lines = [
         f"Memory export — {NAME} / {now_str}",
         "",
@@ -2463,11 +3611,6 @@ async def export_memory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Summary:\n{rsumm}",
         "",
         "Recent facts:\n" + ("\n".join("- " + f for f in rfts) or "(none)"),
-        "",
-        "=== SELF-IMAGE ===",
-        "\n".join(f"- {t}: {d['score']}/10" for t, d in items.items()) or "(none yet)",
-        "",
-        f"Next-conversation goal: {goal}",
     ]
     if ms_list:
         lines += [
@@ -2658,68 +3801,6 @@ async def energy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Energy set to **{lvl}**. Use /energy off to clear.", parse_mode="Markdown")
 
 
-# --- Inside joke bank ---
-async def add_joke_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = " ".join(context.args).strip() if context.args else ""
-    if not text or "|" not in text:
-        await update.message.reply_text(
-            "Usage: /addjoke <phrase> | <meaning> [| tone]\n\n"
-            "Example: /addjoke the soup incident | failed at reheating soup | playful\n"
-            "Tone defaults to 'playful' if not specified."
-        )
-        return
-    parts = [p.strip() for p in text.split("|")]
-    phrase = parts[0]
-    meaning = parts[1] if len(parts) > 1 else ""
-    tone = parts[2] if len(parts) > 2 else "playful"
-    if not phrase or not meaning:
-        await update.message.reply_text("Need at least a phrase and a meaning.")
-        return
-    inside_jokes.append({
-        "id": _new_joke_id(),
-        "phrase": phrase[:80],
-        "meaning": meaning[:160],
-        "tone": tone[:30],
-        "last_used": 0,
-        "cooldown_days": 7,
-    })
-    save_jokes()
-    await update.message.reply_text(f'😂 Added joke: "{phrase}"')
-
-
-async def list_jokes_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not inside_jokes:
-        await update.message.reply_text(
-            "No inside jokes yet. Use /addjoke to add one.\n\n"
-            "Format: /addjoke <phrase> | <meaning> [| tone]"
-        )
-        return
-    now = time.time()
-    lines = []
-    for j in inside_jokes:
-        last = j.get("last_used", 0)
-        cd = j.get("cooldown_days", 7)
-        ready_in = max(0, (last + cd * 86400 - now) / 3600)
-        status = "ready" if ready_in <= 0 else f"on cooldown ({round(ready_in)}h left)"
-        lines.append(f"{j['id']}. \"{j['phrase']}\" ({j['tone']}) — {j['meaning']} [{status}]")
-    await _reply_chunked(update, "😂 Inside jokes:\n\n" + "\n".join(lines)
-                         + "\n\nUse /deljoke <id> to remove one.")
-
-
-async def del_joke_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args or not context.args[0].isdigit():
-        await update.message.reply_text("Usage: /deljoke <id from /jokes>")
-        return
-    jid = int(context.args[0])
-    target = next((j for j in inside_jokes if j["id"] == jid), None)
-    if not target:
-        await update.message.reply_text("No joke with that id.")
-        return
-    inside_jokes.remove(target)
-    save_jokes()
-    await update.message.reply_text(f'🗑️ Removed joke: "{target["phrase"]}"')
-
-
 # --- Wardrobe ---
 async def wardrobe_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     outfits = wardrobe.get("outfits") or []
@@ -2819,6 +3900,48 @@ async def nudges_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # --- Inline keyboard menu ---
+async def _send_voice_reply(context, chat_id: int, text: str):
+    """Generate TTS audio and send as a Telegram voice message."""
+    try:
+        resp = await asyncio.to_thread(
+            lambda: _session.post(
+                f"{NANOGPT_BASE_URL}/audio/speech",
+                headers={"Authorization": f"Bearer {NANOGPT_API_KEY}"},
+                json={"model": TTS_MODEL, "input": text, "voice": TTS_VOICE},
+                timeout=60,
+            )
+        )
+        resp.raise_for_status()
+        await context.bot.send_voice(chat_id=chat_id, voice=BytesIO(resp.content))
+    except Exception as e:
+        log.warning("TTS failed: %s", e)
+
+
+async def voice_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    args = context.args or []
+    arg = args[0].lower() if args else ""
+    if arg in ("off", "disable", "no"):
+        voice_reply[chat_id] = False
+        save_state()
+        await update.message.reply_text("🔇 Voice replies off.")
+        return
+    if arg in ("on", "enable", "yes"):
+        voice_reply[chat_id] = True
+        save_state()
+        await update.message.reply_text(f"🔊 Voice replies on ({int(TTS_CHANCE * 100)}% chance per message).")
+        return
+    current = voice_reply.get(chat_id, False)
+    if current:
+        voice_reply[chat_id] = False
+        save_state()
+        await update.message.reply_text("🔇 Voice replies off.")
+    else:
+        voice_reply[chat_id] = True
+        save_state()
+        await update.message.reply_text(f"🔊 Voice replies on ({int(TTS_CHANCE * 100)}% chance per message).")
+
+
 def _build_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🧠 Memory", callback_data="cmd:memory"),
@@ -2831,10 +3954,8 @@ def _build_menu() -> InlineKeyboardMarkup:
          InlineKeyboardButton("💬 Vent", callback_data="cmd:vent")],
         [InlineKeyboardButton("⚡ Low energy", callback_data="energy:low"),
          InlineKeyboardButton("🔄 Clear vibe", callback_data="vibe:off"),
-         InlineKeyboardButton("😂 Jokes", callback_data="cmd:jokes"),
          InlineKeyboardButton("👗 Wardrobe", callback_data="cmd:wardrobe")],
         [InlineKeyboardButton("📸 Selfie", callback_data="cmd:selfie"),
-         InlineKeyboardButton("🪞 Self-image", callback_data="cmd:selfimage"),
          InlineKeyboardButton("💓 Check in", callback_data="cmd:heartbeat"),
          InlineKeyboardButton("📊 Nudges", callback_data="cmd:nudges")],
     ])
@@ -2888,17 +4009,12 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rsumm = (recent_summaries.get(chat_id) or "").strip() or "(nothing yet)"
         rfts = recent_facts.get(chat_id) or []
         ms_list = milestones.get(chat_id) or []
-        goal = (next_goals.get(chat_id) or "").strip() or "(none)"
-        items = beliefs.get(chat_id, {}).get("items") or {}
         lines = [
             f"Memory export — {NAME} / {now_str}", "",
             "=== LONG-TERM ===", f"Summary:\n{summ}", "",
             "Facts:\n" + ("\n".join("- " + f for f in fts) or "(none)"), "",
             "=== RECENT ===", f"Summary:\n{rsumm}", "",
-            "Facts:\n" + ("\n".join("- " + f for f in rfts) or "(none)"), "",
-            "=== SELF-IMAGE ===",
-            "\n".join(f"- {t}: {d['score']}/10" for t, d in items.items()) or "(none yet)", "",
-            f"Next goal: {goal}",
+            "Facts:\n" + ("\n".join("- " + f for f in rfts) or "(none)"),
         ]
         if ms_list:
             lines += ["", "=== MILESTONES ===",
@@ -2949,20 +4065,6 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await ensure_weather()
         await send_selfie(context, chat_id, "", announce_errors=True)
 
-    elif data == "cmd:jokes":
-        if not inside_jokes:
-            await _send("No inside jokes yet. Use /addjoke.")
-        else:
-            now = time.time()
-            lines = []
-            for j in inside_jokes:
-                last = j.get("last_used", 0)
-                cd = j.get("cooldown_days", 7)
-                ready_in = max(0, (last + cd * 86400 - now) / 3600)
-                status = "ready" if ready_in <= 0 else f"~{round(ready_in)}h cooldown"
-                lines.append(f'• "{j["phrase"]}" — {status}')
-            await _send("😂 Inside jokes:\n" + "\n".join(lines))
-
     elif data == "cmd:wardrobe":
         outfits = wardrobe.get("outfits") or []
         current = wardrobe.get("current")
@@ -2974,15 +4076,6 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if current and current not in outfits:
                 lines.insert(0, f"Wearing: {current}")
             await _send("👗 Wardrobe:\n" + "\n".join(lines))
-
-    elif data == "cmd:selfimage":
-        items = beliefs.get(chat_id, {}).get("items") or {}
-        if not items:
-            await _send("Nothing yet — runs at the first nightly reflection.")
-        else:
-            lines = [f"• {t}: {d['score']}/10" for t, d in items.items()]
-            goal = (next_goals.get(chat_id) or "").strip() or "(none)"
-            await _send("🪞 Self-image:\n" + "\n".join(lines) + f"\n\nNext goal: {goal}")
 
     elif data == "cmd:heartbeat":
         try:
@@ -3014,12 +4107,182 @@ async def remember_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def forget_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
-    summaries[chat_id] = ""
-    facts[chat_id] = []
-    recent_summaries[chat_id] = ""
-    recent_facts[chat_id] = []
+    keyword = " ".join(context.args).strip().lower() if context.args else ""
+    if not keyword:
+        summaries[chat_id] = ""
+        facts[chat_id] = []
+        recent_summaries[chat_id] = ""
+        recent_facts[chat_id] = []
+        save_state()
+        await update.message.reply_text("🧹 Long-term and recent memory wiped (current chat kept).")
+        return
+    removed = 0
+    for store in (facts, recent_facts):
+        old = store.get(chat_id) or []
+        new = [f for f in old if keyword not in f.lower()]
+        removed += len(old) - len(new)
+        store[chat_id] = new
     save_state()
-    await update.message.reply_text("🧹 Long-term and recent memory wiped (current chat kept).")
+    if removed:
+        await update.message.reply_text(f"🧹 Removed {removed} fact(s) matching \"{keyword}\".")
+    else:
+        await update.message.reply_text(f"Nothing found matching \"{keyword}\".")
+
+
+async def addmem_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_allowed(update.effective_user.id):
+        return
+    text = " ".join(context.args).strip() if context.args else ""
+    if not text:
+        await update.message.reply_text("Usage: /addmem <memory text>")
+        return
+    await asyncio.to_thread(_append_memory, text)
+    await update.message.reply_text(f"✓ Remembered: {text}")
+
+
+async def mems_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_allowed(update.effective_user.id):
+        return
+    entries = _read_memories()
+    if not entries:
+        await update.message.reply_text("[no NPC memories yet]")
+        return
+    lines = [f"{i+1}. {e}" for i, e in enumerate(entries)]
+    chunk, chunks, size = [], [], 0
+    for line in lines:
+        if size + len(line) + 1 > 3800:
+            chunks.append("\n".join(chunk))
+            chunk, size = [], 0
+        chunk.append(line)
+        size += len(line) + 1
+    if chunk:
+        chunks.append("\n".join(chunk))
+    for part in chunks:
+        await update.message.reply_text(part)
+
+
+async def delmem_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_allowed(update.effective_user.id):
+        return
+    arg = " ".join(context.args).strip() if context.args else ""
+    if not arg:
+        await update.message.reply_text("Usage: /delmem <keyword or line number>")
+        return
+    entries = _read_memories()
+    if arg.isdigit():
+        idx = int(arg) - 1
+        if 0 <= idx < len(entries):
+            removed = entries.pop(idx)
+            MEMORIES_FILE.write_text("\n".join(entries) + "\n", encoding="utf-8")
+            _memories_cache["text"] = None
+            _memories_cache["ts"] = 0.0
+            _memory_word_cache.clear()
+            await update.message.reply_text(f"✓ Removed: {removed}")
+        else:
+            await update.message.reply_text("No memory at that number.")
+    else:
+        before = len(entries)
+        entries = [e for e in entries if arg.lower() not in e.lower()]
+        if len(entries) < before:
+            MEMORIES_FILE.write_text("\n".join(entries) + "\n", encoding="utf-8")
+            _memories_cache["text"] = None
+            _memories_cache["ts"] = 0.0
+            _memory_word_cache.clear()
+            await update.message.reply_text(
+                f"✓ Removed {before - len(entries)} entr(ies) matching '{arg}'."
+            )
+        else:
+            await update.message.reply_text(f"No memories matched '{arg}'.")
+
+
+def _mentions_third_party(text: str, uname: str) -> bool:
+    """True if text names someone other than the user or the character (i.e. an NPC)."""
+    known = {uname.lower()} | {w.lower() for w in (NAME or "").split()}
+    for nm in re.findall(r"\b[A-Z][a-zA-Z'-]{2,}\b", text):
+        if nm.lower() not in _CAP_STOP and nm.lower() not in known:
+            return True
+    return False
+
+
+async def correct_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Fix a wrong memory in one step: remove anything matching <wrong>, then (optionally)
+    remember <right> in its place. Usage: /correct <wrong> => <right>"""
+    chat_id = update.effective_chat.id
+    raw = " ".join(context.args).strip() if context.args else ""
+    if not raw:
+        await update.message.reply_text(
+            "Usage: /correct <wrong> => <right>\n"
+            "Removes any memory matching <wrong>, then remembers <right> instead.\n"
+            "Leave off the \"=> <right>\" half to just unlearn the wrong thing."
+        )
+        return
+    wrong, _, right = raw.partition("=>")
+    wrong, right = wrong.strip(), right.strip()
+    if not wrong:
+        await update.message.reply_text("Tell me the wrong bit: /correct <wrong> => <right>")
+        return
+    key = wrong.lower()
+
+    # Unlearn: drop matching entries from the NPC memory file and the user-fact lists.
+    removed = 0
+    npc = _read_memories()
+    kept = [e for e in npc if key not in e.lower()]
+    if len(kept) < len(npc):
+        removed += len(npc) - len(kept)
+        await asyncio.to_thread(_rewrite_memories, kept)
+    for store in (facts, recent_facts):
+        old = store.get(chat_id) or []
+        new = [f for f in old if key not in f.lower()]
+        removed += len(old) - len(new)
+        store[chat_id] = new
+
+    # Relearn: route the correction to the store it belongs in (NPC memory vs. user facts).
+    added_to = ""
+    if right:
+        uname = user_names.get(chat_id, "you")
+        if _mentions_third_party(right, uname):
+            await asyncio.to_thread(_append_memory, right)
+            added_to = "NPC memory"
+        else:
+            fts = facts.setdefault(chat_id, [])
+            if right not in fts:
+                fts.append(right)
+            added_to = f"what {NAME} knows about you"
+    save_state()
+
+    msg = (f"🧹 Removed {removed} matching memor{'y' if removed == 1 else 'ies'}."
+           if removed else f"Nothing matched \"{wrong}\" to remove.")
+    if right:
+        msg += f"\n📌 Now remembering instead ({added_to}): {right}"
+    await update.message.reply_text(msg)
+
+
+async def recall_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Search facts and summaries for a keyword and show matches."""
+    chat_id = update.effective_chat.id
+    keyword = " ".join(context.args).strip().lower() if context.args else ""
+    if not keyword:
+        await update.message.reply_text("Usage: /recall <keyword>")
+        return
+    hits = []
+    for f in (facts.get(chat_id) or []):
+        if keyword in f.lower():
+            hits.append(f"[fact] {f}")
+    for f in (recent_facts.get(chat_id) or []):
+        if keyword in f.lower():
+            hits.append(f"[recent] {f}")
+    summ = (summaries.get(chat_id) or "").strip()
+    if summ and keyword in summ.lower():
+        hits.append(f"[summary] {summ[:300]}{'…' if len(summ) > 300 else ''}")
+    rsumm = (recent_summaries.get(chat_id) or "").strip()
+    if rsumm and keyword in rsumm.lower():
+        hits.append(f"[recent summary] {rsumm[:300]}{'…' if len(rsumm) > 300 else ''}")
+    if hits:
+        await update.message.reply_text(
+            f"🔍 Found {len(hits)} match(es) for \"{keyword}\":\n\n" + "\n\n".join(hits)
+        )
+    else:
+        await update.message.reply_text(f"Nothing found for \"{keyword}\".")
 
 
 async def addpayment(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3313,6 +4576,232 @@ async def backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Nothing to back up yet.")
 
 
+async def recap_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Summarize recent conversation, including rolled-up history if available."""
+    chat_id = update.effective_chat.id
+    uname = user_names.get(chat_id, "you")
+    hist = conversation_history.get(chat_id, [])
+    rolling = (recent_summaries.get(chat_id) or "").strip()
+    if not hist and not rolling:
+        await update.message.reply_text("Nothing to recap yet.")
+        return
+    parts = []
+    if rolling:
+        parts.append(f"BACKGROUND (older conversation):\n{rolling}")
+    if hist:
+        recent = hist[-20:]
+        convo = "\n".join(
+            f"{(NAME if m['role'] == 'assistant' else uname)}: {m['content']}" for m in recent
+        )
+        parts.append(f"RECENT MESSAGES:\n{convo}")
+    sys_msg = (
+        f"Give a 2-3 sentence plain-text recap of the conversation between {NAME} and {uname} "
+        f"based on the material below. Cover what they've talked about and any meaningful moments. "
+        f"No headers, no bullets, no markdown."
+    )
+    raw = call_nanogpt(
+        [{"role": "system", "content": sys_msg}, {"role": "user", "content": "\n\n".join(parts)}],
+        model=MOOD_MODEL,
+    )
+    await update.message.reply_text(raw.strip() or "Nothing to recap.")
+
+
+async def quiet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Pause proactive messages for X hours (/quiet 3h) or cancel (/quiet off)."""
+    chat_id = update.effective_chat.id
+    arg = (context.args[0].strip().lower() if context.args else "").rstrip("h").strip()
+    if arg in ("off", "cancel", "0", ""):
+        if quiet_until.pop(chat_id, None):
+            save_state()
+            await update.message.reply_text("Proactive messages back on.")
+        else:
+            ts = quiet_until.get(chat_id)
+            if ts and time.time() < ts:
+                remaining = int((ts - time.time()) / 60)
+                await update.message.reply_text(
+                    f"Quiet mode active for ~{remaining} more min. Send /quiet off to cancel."
+                )
+            else:
+                await update.message.reply_text(
+                    "Quiet mode is off. Use /quiet <hours> (e.g. /quiet 3) to pause proactives."
+                )
+        return
+    try:
+        hours = float(arg)
+        if hours <= 0:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("Usage: /quiet <hours>  e.g. /quiet 3  |  /quiet off to cancel")
+        return
+    quiet_until[chat_id] = time.time() + hours * 3600
+    save_state()
+    await update.message.reply_text(f"Proactive messages paused for {hours:g}h. Send /quiet off to cancel early.")
+
+
+async def life_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """View or update the character's life arc (life.txt).
+    /life          — show current content
+    /life <text>   — replace with new arc description
+    /life add <text> — append a line to the existing arc
+    """
+    args = context.args or []
+    if not args:
+        current = LIFE_ARC_FILE.read_text(encoding="utf-8").strip() if LIFE_ARC_FILE.exists() else "(empty)"
+        await update.message.reply_text(
+            f"Current life arc:\n{current}\n\n"
+            f"Usage:\n/life <text> — replace\n/life add <text> — append"
+        )
+        return
+    if args[0].lower() == "add":
+        text = " ".join(args[1:]).strip()
+        if not text:
+            await update.message.reply_text("Usage: /life add <text>")
+            return
+        with LIFE_ARC_FILE.open("a", encoding="utf-8") as f:
+            f.write(f"\n{text}")
+        _life_arc_cache["text"] = None
+        await update.message.reply_text(f"Added to life arc: {text}")
+    else:
+        text = " ".join(args).strip()
+        LIFE_ARC_FILE.write_text(text, encoding="utf-8")
+        _life_arc_cache["text"] = None
+        await update.message.reply_text(f"Life arc updated: {text}")
+
+
+def _context_file_cmd(file: "Path", cache: dict, label: str):
+    """Return an (args, file, cache, label) handler body factory — shared logic for /people, /projects."""
+    async def _cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        args = context.args or []
+        if not args:
+            current = file.read_text(encoding="utf-8").strip() if file.exists() else "(empty)"
+            await update.message.reply_text(
+                f"*{label}:*\n{current}\n\n"
+                f"/{label.lower()} <text> — replace\n/{label.lower()} add <text> — append",
+                parse_mode="Markdown",
+            )
+            return
+        if args[0].lower() == "add":
+            text = " ".join(args[1:]).strip()
+            if not text:
+                await update.message.reply_text(f"Usage: /{label.lower()} add <text>")
+                return
+            with file.open("a", encoding="utf-8") as f:
+                f.write(f"\n{text}")
+            cache["text"] = None
+            await update.message.reply_text(f"{label} updated (added): {text}")
+        else:
+            text = " ".join(args).strip()
+            file.write_text(text, encoding="utf-8")
+            cache["text"] = None
+            await update.message.reply_text(f"{label} updated: {text}")
+    return _cmd
+
+
+people_cmd = _context_file_cmd(PEOPLE_FILE, _people_cache, "People")
+projects_cmd = _context_file_cmd(PROJECTS_FILE, _projects_cache, "Projects")
+
+
+async def schedule_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """View or edit schedule.txt from Telegram.
+    /schedule          — show full schedule
+    /schedule <text>   — replace entire schedule
+    /schedule add <text> — append a line
+    """
+    args = context.args or []
+    if not args:
+        current = SCHEDULE_FILE.read_text(encoding="utf-8").strip() if SCHEDULE_FILE.exists() else "(empty)"
+        await update.message.reply_text(
+            f"*Schedule:*\n{current}\n\n"
+            f"/schedule <text> — replace\n/schedule add <text> — append",
+            parse_mode="Markdown",
+        )
+        return
+    if args[0].lower() == "add":
+        text = " ".join(args[1:]).strip()
+        if not text:
+            await update.message.reply_text("Usage: /schedule add <text>")
+            return
+        with SCHEDULE_FILE.open("a", encoding="utf-8") as f:
+            f.write(f"\n{text}")
+        await update.message.reply_text(f"Schedule updated (added): {text}")
+    else:
+        text = " ".join(args).strip()
+        SCHEDULE_FILE.write_text(text, encoding="utf-8")
+        await update.message.reply_text(f"Schedule updated.")
+
+
+async def today_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Append a mid-day note to day.txt so the character picks it up in context."""
+    text = " ".join(context.args).strip() if context.args else ""
+    if not text:
+        current = DAY_FILE.read_text(encoding="utf-8").strip() if DAY_FILE.exists() else "(empty)"
+        await update.message.reply_text(f"Current day context:\n{current}\n\nUsage: /today <note>")
+        return
+    with DAY_FILE.open("a", encoding="utf-8") as f:
+        f.write(f"\n{text}")
+    _day_cache["text"] = None  # invalidate so next read picks it up
+    await update.message.reply_text(f"Added to today's context: {text}")
+
+
+async def note_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Manually append a note about yourself to user_notes.txt."""
+    text = " ".join(context.args).strip() if context.args else ""
+    if not text:
+        current = USER_NOTES_FILE.read_text(encoding="utf-8").strip() if USER_NOTES_FILE.exists() else "(empty)"
+        await update.message.reply_text(f"Your notes:\n{current}\n\nUsage: /note <something you have going on>")
+        return
+    _append_user_note(text)
+    _user_notes_cache["text"] = None  # invalidate cache
+    await update.message.reply_text(f"Noted: {text}")
+
+
+async def notes_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """View and manage user_notes.txt entries.
+    /notes           — list numbered
+    /notes del <n>   — delete entry n
+    /notes clear     — wipe all
+    """
+    args = context.args or []
+    existing = USER_NOTES_FILE.read_text(encoding="utf-8").strip() if USER_NOTES_FILE.exists() else ""
+    lines = [l for l in existing.splitlines() if l.strip()]
+
+    if not args:
+        if not lines:
+            await update.message.reply_text("No notes yet. Use /note <text> to add one.")
+            return
+        numbered = "\n".join(f"{i+1}. {l}" for i, l in enumerate(lines))
+        await update.message.reply_text(
+            f"*Your notes:*\n{numbered}\n\n/notes del <n> to remove one",
+            parse_mode="Markdown",
+        )
+        return
+
+    if args[0].lower() == "clear":
+        USER_NOTES_FILE.write_text("", encoding="utf-8")
+        _user_notes_cache["text"] = None
+        await update.message.reply_text("Notes cleared.")
+        return
+
+    if args[0].lower() == "del":
+        if len(args) < 2:
+            await update.message.reply_text("Usage: /notes del <n>")
+            return
+        try:
+            idx = int(args[1]) - 1
+            if not (0 <= idx < len(lines)):
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text(f"Invalid number. You have {len(lines)} note(s).")
+            return
+        removed = lines.pop(idx)
+        USER_NOTES_FILE.write_text("\n".join(lines), encoding="utf-8")
+        _user_notes_cache["text"] = None
+        await update.message.reply_text(f"Removed: {removed}")
+        return
+
+    await update.message.reply_text("Usage: /notes | /notes del <n> | /notes clear")
+
+
 async def weekly_backup(context: ContextTypes.DEFAULT_TYPE):
     owner = get_owner()
     if owner is None or _today().weekday() != BACKUP_WEEKDAY:
@@ -3323,21 +4812,25 @@ async def weekly_backup(context: ContextTypes.DEFAULT_TYPE):
         print(f"[backup] Weekly backup sent: {sent}")
 
 
-# --- One-off reminders ---
+# --- One-off and daily reminders ---
 async def fire_reminder(context: ContextTypes.DEFAULT_TYPE):
     rid = context.job.data
     r = next((x for x in reminders if x["id"] == rid), None)
     if not r:
         return  # was cancelled
-    try:
-        await context.bot.send_message(chat_id=r["chat_id"], text=f"⏰ Reminder: {r['text']}")
-    finally:
+    await context.bot.send_message(chat_id=r["chat_id"], text=f"⏰ Reminder: {r['text']}")
+    if not r.get("daily"):
         if r in reminders:
             reminders.remove(r)
             save_reminders()
 
 
 def schedule_reminder(job_queue, r: dict):
+    if r.get("daily"):
+        h, m = [int(x) for x in r["due"].split(":")]
+        t = dtime(h, m, tzinfo=TZ) if TZ else dtime(h, m)
+        job_queue.run_daily(fire_reminder, time=t, data=r["id"])
+        return
     due = datetime.fromisoformat(r["due"])
     now = datetime.now(TZ) if TZ else datetime.now()
     # If the bot was down when it was due, deliver shortly after startup instead of dropping it.
@@ -3398,9 +4891,464 @@ async def delreminder(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"🗑️ Cancelled: {target['text']}")
 
 
+async def setreminder_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = context.args or []
+    if len(args) < 2:
+        await update.message.reply_text(
+            "Usage: /setreminder HH:MM message\n"
+            "Example: /setreminder 08:30 take meds\n\n"
+            "Sets a reminder that fires every day at that time.\n"
+            "Use /reminders to list and /delreminder to cancel."
+        )
+        return
+    try:
+        h, m = [int(x) for x in args[0].split(":")]
+        assert 0 <= h < 24 and 0 <= m < 60
+    except Exception:
+        await update.message.reply_text("Time must be HH:MM (e.g. 08:30 or 14:00)")
+        return
+    text = " ".join(args[1:])
+    rid = _new_reminder_id()
+    r = {"id": rid, "chat_id": update.effective_chat.id,
+         "due": f"{h:02d}:{m:02d}", "text": text, "daily": True}
+    reminders.append(r)
+    save_reminders()
+    schedule_reminder(context.job_queue, r)
+    await update.message.reply_text(f"⏰ Got it — I'll remind you daily at {h:02d}:{m:02d}: {text}")
+
+
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if not _is_allowed(update.effective_user.id):
+        return
+    if not _rate_ok(update.effective_user.id):
+        return
+    user_names[chat_id] = update.effective_user.first_name or "you"
+    gap_hours = (time.time() - last_seen.get(chat_id, time.time())) / 3600
+    nudge_mood(chat_id, gap_hours)
+    last_seen[chat_id] = time.time()
+    if get_owner() is None:
+        set_owner(chat_id)
+        save_state()
+
+    await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+    try:
+        voice_file = await context.bot.get_file(update.message.voice.file_id)
+        voice_bytes = await voice_file.download_as_bytearray()
+        resp = _session.post(
+            f"{NANOGPT_BASE_URL}/audio/transcriptions",
+            headers={"Authorization": f"Bearer {NANOGPT_API_KEY}"},
+            files={"file": ("voice.ogg", bytes(voice_bytes), "audio/ogg")},
+            data={"model": WHISPER_MODEL},
+            timeout=60,
+        )
+        resp.raise_for_status()
+        transcript = resp.json().get("text", "").strip()
+    except Exception as e:
+        log.warning("Voice transcription failed: %s", e)
+        await context.bot.send_message(chat_id=chat_id,
+                                       text="[couldn't make out that voice note]")
+        return
+
+    if not transcript:
+        return
+
+    try:
+        content = f"[voice message]: {transcript}"
+        messages = assemble_messages(chat_id, content)
+        ai_response = await reply_with_typing(context, chat_id, messages, fallback=FALLBACK_MODEL)
+        ai_response = await maybe_search(context, chat_id, messages, ai_response, user_names[chat_id])
+        await _deliver(update, context, chat_id, transcript, ai_response)
+        # Log a note about the voice message so it's preserved in memory
+        ts = datetime.now(tz=TZ).strftime("%b %d")
+        snippet = transcript[:150] + ("…" if len(transcript) > 150 else "")
+        voice_fact = f"[{ts}] Voice note: \"{snippet}\""
+        rfts = recent_facts.setdefault(chat_id, [])
+        rfts.append(voice_fact)
+        if len(rfts) > RECENT_FACTS_MAX:
+            rfts.pop(0)
+        save_state()
+    except Exception as e:
+        log.error("Voice handler error: %s", e)
+        await context.bot.send_message(chat_id=chat_id, text=f"❌ Something went wrong: {e}")
+
+
+async def _run_ffmpeg(*args: str) -> tuple[bytes, bytes]:
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    return await proc.communicate()
+
+
+async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if not _is_allowed(update.effective_user.id):
+        return
+    if not _rate_ok(update.effective_user.id):
+        return
+    user_names[chat_id] = update.effective_user.first_name or "you"
+    gap_hours = (time.time() - last_seen.get(chat_id, time.time())) / 3600
+    nudge_mood(chat_id, gap_hours)
+    last_seen[chat_id] = time.time()
+    if get_owner() is None:
+        set_owner(chat_id)
+        save_state()
+
+    video = update.message.video or update.message.video_note
+    if not video:
+        return
+
+    if video.file_size and video.file_size > VIDEO_MAX_SIZE_MB * 1024 * 1024:
+        await context.bot.send_message(chat_id=chat_id,
+            text=f"[video's too big — max {VIDEO_MAX_SIZE_MB}MB]")
+        return
+
+    await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+    caption = (getattr(update.message, "caption", None) or "").strip()
+
+    frame_data_url = None
+    transcript = None
+
+    try:
+        tg_file = await context.bot.get_file(video.file_id)
+        video_bytes = bytes(await tg_file.download_as_bytearray())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            video_path = os.path.join(tmpdir, "video.mp4")
+            frame_path = os.path.join(tmpdir, "frame.jpg")
+            audio_path = os.path.join(tmpdir, "audio.ogg")
+
+            with open(video_path, "wb") as f:
+                f.write(video_bytes)
+
+            # Extract frame and audio in parallel
+            frame_res, audio_res = await asyncio.gather(
+                _run_ffmpeg("-y", "-i", video_path, "-ss", "00:00:01",
+                            "-vframes", "1", "-f", "image2", frame_path),
+                _run_ffmpeg("-y", "-i", video_path, "-vn", "-acodec",
+                            "libopus", audio_path),
+                return_exceptions=True,
+            )
+
+            if not isinstance(frame_res, Exception) and os.path.exists(frame_path):
+                with open(frame_path, "rb") as f:
+                    frame_data_url = "data:image/jpeg;base64," + base64.b64encode(f.read()).decode()
+            else:
+                log.warning("Video frame extraction failed: %s", frame_res)
+
+            if not isinstance(audio_res, Exception) and os.path.exists(audio_path):
+                with open(audio_path, "rb") as f:
+                    audio_bytes = f.read()
+                try:
+                    resp = _session.post(
+                        f"{NANOGPT_BASE_URL}/audio/transcriptions",
+                        headers={"Authorization": f"Bearer {NANOGPT_API_KEY}"},
+                        files={"file": ("audio.ogg", audio_bytes, "audio/ogg")},
+                        data={"model": WHISPER_MODEL},
+                        timeout=60,
+                    )
+                    resp.raise_for_status()
+                    transcript = resp.json().get("text", "").strip() or None
+                except Exception as e:
+                    log.warning("Video transcription failed: %s", e)
+            else:
+                log.warning("Video audio extraction failed: %s", audio_res)
+
+    except Exception as e:
+        log.error("Video processing error: %s", e)
+        await context.bot.send_message(chat_id=chat_id,
+            text=f"❌ Couldn't process that video: {e}")
+        return
+
+    if not frame_data_url and not transcript:
+        await context.bot.send_message(chat_id=chat_id, text="[couldn't read that video]")
+        return
+
+    uname = user_names[chat_id]
+    parts = []
+    if caption:
+        parts.append(caption)
+    if transcript:
+        parts.append(f"[audio transcript: {transcript}]")
+    if not parts:
+        parts.append(f"{uname} just sent you a video. React to it in character.")
+    prompt = " ".join(parts)
+    user_mem = f"[sent a video] {caption} {transcript or ''}".strip()
+
+    try:
+        await ensure_weather()
+        model = VISION_MODEL if frame_data_url else NANOGPT_MODEL
+        fallback = VISION_FALLBACK if frame_data_url else FALLBACK_MODEL
+        messages = assemble_messages(chat_id, prompt, image_data_url=frame_data_url)
+        ai_response = await reply_with_typing(context, chat_id, messages,
+                                              model=model, fallback=fallback)
+        ai_response = await maybe_search(context, chat_id, messages, ai_response, uname,
+                                         model=model, fallback=fallback)
+        await _deliver(update, context, chat_id, user_mem, ai_response)
+    except Exception as e:
+        log.error("Video handler reply error: %s", e)
+        await context.bot.send_message(chat_id=chat_id, text=f"❌ Something went wrong: {e}")
+
+
+PDF_MAX_SIZE_MB = int(os.getenv("PDF_MAX_SIZE_MB", "20"))
+PDF_MAX_CHARS = int(os.getenv("PDF_MAX_CHARS", "16000"))
+PDF_OCR_MAX_PAGES = int(os.getenv("PDF_OCR_MAX_PAGES", "4"))
+
+
+async def _pdf_ocr_fallback(context, update, chat_id: int, raw_bytes: bytes,
+                            fname: str, caption: str, uname: str) -> None:
+    """Render image-only PDF pages via mutool and pass to the vision model."""
+    import glob, shutil, subprocess, tempfile
+    home = os.path.expanduser("~")
+    tmp_dir = tempfile.mkdtemp(dir=home, prefix="bot_pdf_")
+    try:
+        pdf_path = os.path.join(tmp_dir, "input.pdf")
+        with open(pdf_path, "wb") as f:
+            f.write(raw_bytes)
+        out_pattern = os.path.join(tmp_dir, "page-%d.png")
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            ["mutool", "draw", "-o", out_pattern, "-r", "150", pdf_path],
+            capture_output=True, timeout=60,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode(errors="replace")[:200]
+            raise RuntimeError(f"mutool failed: {err}")
+        pages = sorted(glob.glob(os.path.join(tmp_dir, "page-*.png")))[:PDF_OCR_MAX_PAGES]
+        if not pages:
+            raise RuntimeError("mutool produced no pages")
+        page_data_urls = []
+        for p in pages:
+            with open(p, "rb") as f:
+                page_data_urls.append("data:image/png;base64," + base64.b64encode(f.read()).decode())
+
+        # Step 1: extract text via vision model — clear extraction task, no character voice
+        extract_content: list = [{"type": "text", "text":
+            f"Transcribe all text content from these {len(pages)} scanned document page(s). "
+            f"Ignore any app watermarks, scanner logos, or branding. "
+            f"Output only the document text, formatted clearly."}]
+        for data_url in page_data_urls:
+            extract_content.append({"type": "image_url", "image_url": {"url": data_url}})
+        extract_msgs = [
+            {"role": "system", "content": "You are a document text extractor. Transcribe all visible text from the provided images, ignoring watermarks and logos."},
+            {"role": "user", "content": extract_content},
+        ]
+        extracted_text = await asyncio.to_thread(call_nanogpt, extract_msgs, VISION_MODEL)
+        if not extracted_text.strip():
+            raise RuntimeError("vision model couldn't read any content from the pages")
+        _WATERMARK_NAMES = ("camscanner", "adobe scan", "microsoft lens", "genius scan", "tiny scanner")
+        if len(extracted_text.strip()) < 80 or any(w in extracted_text.lower() for w in _WATERMARK_NAMES):
+            raise RuntimeError("only got a scanner watermark — no document content visible")
+
+        # Step 2: character responds to extracted text via DOCUMENT_MODEL (same path as text PDFs)
+        lead = caption or f"I sent you a PDF — {fname}. Take a look."
+        user_prompt = f"{lead}\n\n[PDF contents]\n{extracted_text}"
+        user_mem = f"[sent PDF (image-only): {fname}] {caption}".strip()
+        await ensure_weather()
+        messages = assemble_messages(chat_id, user_prompt)
+        ai_response = await reply_with_typing(context, chat_id, messages, model=DOCUMENT_MODEL)
+        ai_response = await maybe_search(context, chat_id, messages, ai_response, uname,
+                                         model=DOCUMENT_MODEL)
+        await _deliver(update, context, chat_id, user_mem, ai_response)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _extract_pdf_text(raw_bytes: bytes) -> str:
+    """Extract plain text from a PDF using pypdf. Returns empty string on failure."""
+    try:
+        from pypdf import PdfReader
+        from io import BytesIO
+        reader = PdfReader(BytesIO(raw_bytes))
+        pages = []
+        for page in reader.pages:
+            t = (page.extract_text() or "").strip()
+            if t:
+                pages.append(t)
+        return "\n\n".join(pages)
+    except ImportError:
+        return ""  # pypdf not installed; OCR fallback will handle it
+    except Exception as e:
+        raise RuntimeError(f"PDF read failed: {e}")
+
+
+def _format_json_for_prompt(data: dict, fname: str) -> str:
+    """Return a readable text block describing a JSON file."""
+    if data.get("spec") in ("chara_card_v2", "chara_card_v3"):
+        card = data.get("data", data)
+        name = card.get("name", "Unknown")
+        parts = [f"CHARACTER CARD: {name}"]
+        for field, label in (
+            ("description", "Description"),
+            ("personality", "Personality"),
+            ("scenario", "Scenario"),
+            ("system_prompt", "System prompt"),
+            ("first_mes", "First message"),
+            ("mes_example", "Example dialogue"),
+            ("post_history_instructions", "Post-history instructions"),
+            ("creator_notes", "Creator notes"),
+        ):
+            val = (card.get(field) or "").strip()
+            if val:
+                parts.append(f"\n{label}:\n{val}")
+        tags = card.get("tags") or []
+        if tags:
+            parts.append(f"\nTags: {', '.join(tags)}")
+        return "\n".join(parts)
+
+    # Generic JSON: pretty-print with truncation
+    text = json.dumps(data, indent=2, ensure_ascii=False)
+    max_chars = 12000
+    if len(text) > max_chars:
+        text = text[:max_chars] + f"\n\n[... truncated at {max_chars} chars]"
+    return f"[JSON file: {fname}]\n{text}"
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    doc = update.message.document
+    fname = (doc.file_name or "") if doc else ""
+    log.info("Document received: %s (mime: %s)", fname, getattr(doc, "mime_type", "?"))
+
+    is_pdf  = fname.lower().endswith(".pdf") or getattr(doc, "mime_type", "") == "application/pdf"
+    is_json = fname.lower().endswith(".json")
+
+    if not is_pdf and not is_json:
+        return  # unsupported file type — let it fall through silently
+
+    if not _is_allowed(update.effective_user.id):
+        return
+    if not _rate_ok(update.effective_user.id):
+        return
+    user_names[chat_id] = update.effective_user.first_name or "you"
+    gap_hours = (time.time() - last_seen.get(chat_id, time.time())) / 3600
+    nudge_mood(chat_id, gap_hours)
+    last_seen[chat_id] = time.time()
+    if get_owner() is None:
+        set_owner(chat_id)
+        save_state()
+    if not doc:
+        return
+
+    caption = (getattr(update.message, "caption", None) or "").strip()
+    uname = user_names[chat_id]
+
+    # --- PDF branch ---
+    if is_pdf:
+        if not fname:
+            fname = "document.pdf"
+        size_limit = PDF_MAX_SIZE_MB * 1024 * 1024
+        if doc.file_size and doc.file_size > size_limit:
+            await context.bot.send_message(chat_id=chat_id,
+                text=f"[that PDF is too big — max {PDF_MAX_SIZE_MB} MB]")
+            return
+        key = (chat_id, doc.file_unique_id)
+        if key in _pdf_in_flight:
+            await context.bot.send_message(chat_id=chat_id,
+                text="[already working on that PDF — give me a sec]")
+            return
+        _pdf_in_flight.add(key)
+        try:
+            await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+            try:
+                tg_file = await context.bot.get_file(doc.file_id)
+                raw_bytes = bytes(await tg_file.download_as_bytearray())
+                pdf_text = await asyncio.to_thread(_extract_pdf_text, raw_bytes)
+            except Exception as e:
+                log.error("PDF download/read error: %s", e)
+                await context.bot.send_message(chat_id=chat_id, text=f"❌ Couldn't read that PDF: {e}")
+                return
+            if not pdf_text.strip():
+                try:
+                    await _pdf_ocr_fallback(context, update, chat_id, raw_bytes, fname, caption, uname)
+                except FileNotFoundError:
+                    await context.bot.send_message(
+                        chat_id=chat_id,
+                        text="[image-only PDF — install mupdf-tools to enable vision fallback: pkg install mupdf-tools]",
+                    )
+                except Exception as e:
+                    log.error("PDF OCR fallback failed: %s", e)
+                    await context.bot.send_message(
+                        chat_id=chat_id, text=f"[couldn't read that PDF as an image either: {e}]",
+                    )
+                return
+            if len(pdf_text) > PDF_MAX_CHARS:
+                pdf_text = pdf_text[:PDF_MAX_CHARS] + f"\n\n[... truncated at {PDF_MAX_CHARS} chars]"
+            lead = caption or f"I sent you a PDF — {fname}. Take a look."
+            user_prompt = f"{lead}\n\n[PDF contents]\n{pdf_text}"
+            user_mem = f"[sent PDF: {fname}] {caption}".strip()
+            try:
+                await ensure_weather()
+                messages = assemble_messages(chat_id, user_prompt)
+                ai_response = await reply_with_typing(context, chat_id, messages, model=DOCUMENT_MODEL)
+                ai_response = await maybe_search(context, chat_id, messages, ai_response, uname,
+                                                 model=DOCUMENT_MODEL)
+                await _deliver(update, context, chat_id, user_mem, ai_response)
+            except Exception as e:
+                log.error("PDF handler reply error: %s", e)
+                await context.bot.send_message(chat_id=chat_id, text=f"❌ Something went wrong: {e}")
+        finally:
+            _pdf_in_flight.discard(key)
+        return
+
+    # --- JSON branch ---
+    if doc.file_size and doc.file_size > DOCUMENT_MAX_SIZE_MB * 1024 * 1024:
+        await context.bot.send_message(chat_id=chat_id,
+            text=f"[file's too big — max {DOCUMENT_MAX_SIZE_MB}MB for JSON]")
+        return
+
+    await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+    if not fname:
+        fname = "file.json"
+
+    try:
+        tg_file = await context.bot.get_file(doc.file_id)
+        raw_bytes = bytes(await tg_file.download_as_bytearray())
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except json.JSONDecodeError as e:
+        await context.bot.send_message(chat_id=chat_id,
+            text=f"[couldn't parse that JSON: {e}]")
+        return
+    except Exception as e:
+        log.error("Document download error: %s", e)
+        await context.bot.send_message(chat_id=chat_id, text=f"❌ Couldn't read that file: {e}")
+        return
+
+    formatted = _format_json_for_prompt(data, fname)
+
+    is_card = data.get("spec") in ("chara_card_v2", "chara_card_v3")
+    if is_card:
+        card_name = (data.get("data") or data).get("name", "unknown")
+        lead = (
+            f"Here's {card_name}'s character card. Read it and give me your honest take — "
+            f"what's working, what's weak, what you'd change. "
+            f"Don't ask me what the problem is. Just tell me what you see."
+        )
+    else:
+        lead = f"Here's a JSON file — {fname}. Take a look."
+    if caption:
+        lead = caption
+
+    user_prompt = f"{lead}\n\n{formatted}"
+    user_mem = user_prompt
+
+    try:
+        await ensure_weather()
+        messages = assemble_messages(chat_id, user_prompt)
+        ai_response = await reply_with_typing(context, chat_id, messages, model=DOCUMENT_MODEL)
+        ai_response = await maybe_search(context, chat_id, messages, ai_response, uname,
+                                         model=DOCUMENT_MODEL)
+        await _deliver(update, context, chat_id, user_mem, ai_response)
+    except Exception as e:
+        log.error("Document handler reply error: %s", e)
+        await context.bot.send_message(chat_id=chat_id, text=f"❌ Something went wrong: {e}")
+
+
 async def check_usage(update: Update, context: ContextTypes.DEFAULT_TYPE):
     headers = {"Authorization": f"Bearer {NANOGPT_API_KEY}"}
-    response = requests.get(
+    response = _session.get(
         "https://nano-gpt.com/api/subscription/v1/usage",
         headers=headers,
         timeout=30,
@@ -3424,13 +5372,23 @@ async def check_usage(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def _deliver(update, context, chat_id, user_memory_text, ai_response):
     """Shared tail for text and photo handlers: tags, reaction, bubbles, selfie, memory."""
+    if _looks_like_refusal(ai_response):
+        # Provider moderation returned its refusal as the reply text. Never show it to
+        # the user; still remember their message so the next turn keeps context.
+        print(f"[reply] provider refused generation; suppressing refusal for chat {chat_id}.")
+        remember(chat_id, "user", user_memory_text)
+        save_state()
+        return False
     clean, reaction, selfie_hint = extract_tags(ai_response)
+    if clean:
+        clean = _strip_slop(clean)
     placeholder = clean or (
         "[sent a selfie]" if selfie_hint is not None else
         (f"[reacted {reaction}]" if reaction else "")
     )
     remember(chat_id, "user", user_memory_text)
     remember(chat_id, "assistant", placeholder)
+    save_state()  # single write for both history appends
 
     reacted = False
     if reaction and reaction in ALLOWED_REACTIONS:
@@ -3440,13 +5398,33 @@ async def _deliver(update, context, chat_id, user_memory_text, ai_response):
         except Exception as e:
             print("[react] failed:", e)
     if clean:
-        await send_bubbles(context, chat_id, clean)
+        await send_bubbles(context, chat_id, clean, pre_delay=_typing_delay_secs(clean))
+        if voice_reply.get(chat_id) and random.random() < TTS_CHANCE:
+            asyncio.create_task(_send_voice_reply(context, chat_id, clean))
     if selfie_hint is not None:
-        await send_selfie(context, chat_id, selfie_hint, announce_errors=False)
-    if inside_jokes and clean:
-        _check_joke_used(clean)
+        await send_selfie(context, chat_id, selfie_hint, announce_errors=True)
+    if clean:
+        q = _extract_last_question(clean)
+        if q and len(q) > 12:
+            buf = _recent_questions.setdefault(chat_id, [])
+            buf.append(q)
+            if len(buf) > QUESTION_MEMORY_SIZE:
+                buf.pop(0)
     asyncio.create_task(maintain_memory(chat_id))  # background, doesn't delay reply
     asyncio.create_task(update_mood(chat_id))      # background mood appraisal
+    if user_memory_text and not user_memory_text.startswith("[sent "):
+        asyncio.create_task(update_user_notes(chat_id, user_memory_text))
+        asyncio.create_task(update_memories(chat_id, user_memory_text, clean))
+    if FOLLOWUP_ENABLED and clean and context.job_queue and active_vibe(chat_id) != "in-person" and _FOLLOWUP_RE.search(clean):
+        existing = _pending_followup.pop(chat_id, None)
+        if existing:
+            try:
+                existing.schedule_removal()
+            except Exception:
+                pass
+        delay = random.uniform(FOLLOWUP_MIN, FOLLOWUP_MAX)
+        _pending_followup[chat_id] = context.job_queue.run_once(_send_followup, when=delay, data=chat_id)
+        print(f"[followup] scheduled in {delay:.0f}s for chat {chat_id}")
     return reacted
 
 
@@ -3461,12 +5439,12 @@ def _fetch_reddit(url: str) -> str:
     }
     path = urlparse(url).path  # e.g. /r/NecroMerger/s/UFZMQRrTYT
     # Resolve share-link redirects (/s/<id>) to the real post path via the API host.
-    resolved = requests.get("https://oauth.reddit.com" + path, headers=headers,
+    resolved = _session.get("https://oauth.reddit.com" + path, headers=headers,
                             timeout=LINK_FETCH_TIMEOUT, allow_redirects=True)
     base = "https://oauth.reddit.com" + urlparse(resolved.url).path.rstrip("/")
     if not base.endswith(".json"):
         base += "/.json"
-    resp = requests.get(base, headers=headers, timeout=LINK_FETCH_TIMEOUT)
+    resp = _session.get(base, headers=headers, timeout=LINK_FETCH_TIMEOUT)
     resp.raise_for_status()
     data = resp.json()
     post = data[0]["data"]["children"][0]["data"]
@@ -3491,7 +5469,7 @@ def _fetch_reddit(url: str) -> str:
 
 
 def _fetch_generic(url: str) -> str:
-    html = requests.get(url, headers={"User-Agent": _HTTP_UA},
+    html = _session.get(url, headers={"User-Agent": _HTTP_UA},
                         timeout=LINK_FETCH_TIMEOUT).text
     m = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
     title = re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
@@ -3504,7 +5482,7 @@ def _fetch_generic(url: str) -> str:
 def web_search(query: str) -> str:
     """Quick text-only web search (DuckDuckGo HTML, no API key needed)."""
     try:
-        r = requests.post(
+        r = _session.post(
             "https://html.duckduckgo.com/html/", data={"q": query},
             headers={"User-Agent": _SEARCH_UA}, timeout=LINK_FETCH_TIMEOUT,
         )
@@ -3551,6 +5529,10 @@ def fetch_link(url: str):
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    if not _is_allowed(update.effective_user.id):
+        return
+    if not _rate_ok(update.effective_user.id):
+        return
     user_message = update.message.text
     gap_hours = (time.time() - last_seen.get(chat_id, time.time())) / 3600
     nudge_mood(chat_id, gap_hours)
@@ -3560,20 +5542,71 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         set_owner(chat_id)
         save_state()
 
+    # Cancel any pending follow-up — user replied before it fired
+    existing = _pending_followup.pop(chat_id, None)
+    if existing:
+        try:
+            existing.schedule_removal()
+        except Exception:
+            pass
+
     try:
         await ensure_weather()
         content_for_model = user_message
+
+        # If the user is quote-replying to one of our messages via Telegram's reply UI,
+        # inject the quoted text explicitly — especially important for heartbeat messages
+        # that may have been compressed out of the verbatim history window.
+        replied_to = getattr(update.message, "reply_to_message", None)
+        if replied_to and getattr(replied_to.from_user, "is_bot", False):
+            quoted = (replied_to.text or replied_to.caption or "").strip()
+            if quoted and len(quoted) > 5:
+                recent = conversation_history.get(chat_id, [])[-6:]
+                in_recent = any(quoted[:80] in (m.get("content") or "") for m in recent)
+                if not in_recent:
+                    content_for_model = (
+                        f'[replying to your message: "{quoted[:250]}"]\n{user_message}'
+                    )
+
         if LINK_READING:
             link = _URL_RE.search(user_message)
             if link:
                 await context.bot.send_chat_action(chat_id=chat_id, action="typing")
                 fetched = await asyncio.to_thread(fetch_link, link.group(0))
                 if fetched:
-                    content_for_model = (user_message + "\n\n[Content of the link they shared — "
+                    content_for_model = (content_for_model + "\n\n[Content of the link they shared — "
                                          "read it and react in character:\n" + fetched + "\n]")
                 else:
-                    content_for_model = user_message + "\n\n[You tried to open that link but couldn't.]"
+                    content_for_model = content_for_model + "\n\n[You tried to open that link but couldn't.]"
+
+        # Gap-aware opener: when user returns after a long absence, note it this turn only.
+        if gap_hours > GAP_AWARE_HOURS:
+            gap_str = (f"{round(gap_hours)}h" if gap_hours < 48 else f"{round(gap_hours / 24)}d")
+            content_for_model += (
+                f"\n[Note: it's been about {gap_str} since you two last talked. "
+                f"If it fits, acknowledge the gap naturally — brief, not a big deal.]"
+            )
+
+        # Lull detection: track consecutive terse replies and nudge a course-change.
+        if _is_terse(user_message):
+            _terse_count[chat_id] = _terse_count.get(chat_id, 0) + 1
+        else:
+            _terse_count[chat_id] = 0
+        if _terse_count.get(chat_id, 0) >= LULL_THRESHOLD:
+            _terse_count[chat_id] = 0
+            content_for_model += (
+                "\n[Note: they've been giving short responses for a few messages. "
+                "Try shifting gears — bring up something new, check in on how they're doing, "
+                "or let the conversation breathe. Don't push harder on the current thread.]"
+            )
+
         messages = assemble_messages(chat_id, content_for_model)
+        if INNER_VOICE_ENABLED:
+            inner_voice = await generate_inner_voice(chat_id, user_message, user_names[chat_id])
+            if inner_voice:
+                messages.append({"role": "system", "content": (
+                    f"# {NAME}'s private thought — not shown to {user_names[chat_id]}\n{inner_voice.strip()}"
+                )})
         ai_response = await reply_with_typing(context, chat_id, messages, fallback=FALLBACK_MODEL)
         ai_response = await maybe_search(context, chat_id, messages, ai_response, user_names[chat_id])
         reacted = await _deliver(update, context, chat_id, user_message, ai_response)
@@ -3587,8 +5620,55 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"❌ Something went wrong: {str(e)}")
 
 
+async def _log_photo_memory(chat_id: int, data_url: str, caption: str):
+    """Background task: describe a received photo in one sentence and add it to recent_facts."""
+    try:
+        desc_prompt = (
+            "In one concise sentence, describe what you see in this photo — the people, "
+            "setting, mood, or notable details. Just describe what's there, no interpretation."
+        )
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": desc_prompt},
+            {"type": "image_url", "image_url": {"url": data_url}},
+        ]}]
+        desc = await asyncio.to_thread(_one_call, messages, VISION_MODEL)
+        desc = _strip_thinking(desc).strip().strip('"')
+        if desc:
+            ts = datetime.now(tz=TZ).strftime("%b %d")
+            fact = f"[{ts}] Photo received: {desc}"
+            if caption:
+                fact += f' (caption: "{caption}")'
+            rfts = recent_facts.setdefault(chat_id, [])
+            rfts.append(fact)
+            if len(rfts) > RECENT_FACTS_MAX:
+                rfts.pop(0)
+            save_state()
+            print(f"[photo-memory] {fact[:100]}")
+    except Exception as e:
+        print("[photo-memory] failed:", e)
+
+
+async def _send_followup(context: ContextTypes.DEFAULT_TYPE):
+    """Scheduled job: follow up after the bot said 'hold on / brb / give me a sec'."""
+    chat_id = context.job.data
+    _pending_followup.pop(chat_id, None)
+    uname = user_names.get(chat_id, "you")
+    trigger = (
+        f"[SYSTEM: A minute or two ago you told {uname} to hold on or that you'd be right back. "
+        f"Follow up now — whatever you were checking or doing, come back to it naturally and "
+        f"briefly, the way you'd pick up your phone after stepping away. "
+        f"Don't repeat phrases like 'hold on' or apologize for the wait unless it feels right.]"
+    )
+    try:
+        await send_triggered(context, chat_id, trigger)
+    except Exception as e:
+        print(f"[followup] error for chat {chat_id}:", e)
+
+
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    if not _is_allowed(update.effective_user.id):
+        return
     gap_hours = (time.time() - last_seen.get(chat_id, time.time())) / 3600
     nudge_mood(chat_id, gap_hours)
     last_seen[chat_id] = time.time()
@@ -3605,7 +5685,13 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         data_url = "data:image/jpeg;base64," + base64.b64encode(raw).decode()
 
         uname = user_names[chat_id]
-        prompt = caption or f"{uname} just sent you this photo. React to it in character."
+        loc_ctx = ""
+        loc = user_location.get(chat_id)
+        if loc and (time.time() - loc["ts"]) < 4 * 3600:
+            place = await asyncio.to_thread(_reverse_geocode_sync, loc["lat"], loc["lon"])
+            if place:
+                loc_ctx = f" They're near {place} ({loc['lat']:.4f}, {loc['lon']:.4f})."
+        prompt = caption or f"{uname} just sent you this photo.{loc_ctx} React to it in character."
         await ensure_weather()
         messages = assemble_messages(chat_id, prompt, image_data_url=data_url)
         ai_response = await reply_with_typing(context, chat_id, messages,
@@ -3615,14 +5701,50 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         user_mem = f"[sent a photo] {caption}".strip()
         await _deliver(update, context, chat_id, user_mem, ai_response)
+        asyncio.create_task(_log_photo_memory(chat_id, data_url, caption))
         if selfie_ready() and random.random() < PHOTO_SELFIE_CHANCE:
             await send_selfie(context, chat_id, "", announce_errors=False)
     except requests.exceptions.HTTPError as e:
-        await update.message.reply_text(
-            f"⚠️ Vision API Error: {e.response.status_code} — {e.response.text[:200]}"
-        )
+        await send_bubbles(context, chat_id,
+            f"⚠️ Vision API Error: {e.response.status_code} — {e.response.text[:200]}")
     except Exception as e:
-        await update.message.reply_text(f"❌ Couldn't look at that one: {str(e)}")
+        await send_bubbles(context, chat_id, f"❌ Couldn't look at that one: {str(e)}")
+
+
+async def handle_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """React in character to a sticker the user sent."""
+    chat_id = update.effective_chat.id
+    if not _is_allowed(update.effective_user.id):
+        return
+    gap_hours = (time.time() - last_seen.get(chat_id, time.time())) / 3600
+    nudge_mood(chat_id, gap_hours)
+    last_seen[chat_id] = time.time()
+    user_names[chat_id] = update.effective_user.first_name or "you"
+    if get_owner() is None:
+        set_owner(chat_id)
+        save_state()
+    sticker = update.message.sticker
+    emoji = sticker.emoji or ""
+    name = sticker.set_name or ""
+    desc = emoji
+    if name:
+        desc = f"{emoji} (sticker from set: {name})" if emoji else f"sticker from set: {name}"
+    uname = user_names[chat_id]
+    prompt = (
+        f"[{uname} sent you a sticker: {desc}. "
+        f"React naturally in character — a brief, genuine response to the sticker's vibe. "
+        f"No need to describe the sticker; just respond to what it expresses.]"
+    )
+    try:
+        await ensure_weather()
+        messages = assemble_messages(chat_id, prompt)
+        ai_response = await reply_with_typing(context, chat_id, messages, fallback=FALLBACK_MODEL)
+        user_mem = f"[sent a sticker: {desc}]"
+        reacted = await _deliver(update, context, chat_id, user_mem, ai_response)
+        if REACTIONS_AUTO and not reacted:
+            asyncio.create_task(maybe_auto_react(update, emoji or "sticker"))
+    except Exception as e:
+        print(f"[sticker] error:", e)
 
 
 # --- Proactive heartbeat ---
@@ -3654,6 +5776,52 @@ PROACTIVE_SELFIE_CHANCE = 0.15
 # After she reacts to a photo the user sends, chance she fires back a selfie of her own.
 PHOTO_SELFIE_CHANCE = float(os.getenv("PHOTO_SELFIE_CHANCE", "0.20"))
 
+# Auto follow-up: when the bot says "hold on / brb / give me a sec" etc., schedule a
+# brief follow-up message after a short delay, as if she actually went and came back.
+# Disabled by default — set FOLLOWUP_ENABLED=true in .env to turn on.
+FOLLOWUP_ENABLED = os.getenv("FOLLOWUP_ENABLED", "false").lower() == "true"
+_FOLLOWUP_RE = re.compile(
+    r"\b(hold on|hold up|brb|be right back"
+    r"|give me a (sec|second|minute|min)"
+    r"|wait a (sec|second|minute|min)"
+    r"|gimme a (sec|second|minute)|just a (sec|second|minute)"
+    r"|back in a (sec|second|minute|bit)"
+    r"|give me a moment|one moment)\b",
+    re.IGNORECASE,
+)
+FOLLOWUP_MIN = float(os.getenv("FOLLOWUP_MIN_SECS", "45"))
+FOLLOWUP_MAX = float(os.getenv("FOLLOWUP_MAX_SECS", "120"))
+_pending_followup: dict = {}  # chat_id -> scheduled job object (cancel if user replies first)
+
+# Selfie scene deduplication — avoids repeating the same scenario in back-to-back selfies.
+SELFIE_DEDUP_SIZE = int(os.getenv("SELFIE_DEDUP_SIZE", "6"))
+_recent_selfie_hints: dict = {}  # chat_id -> list of recent scene descriptions
+
+# Proactive hook dedup — avoids repeating the same pattern in back-to-back heartbeats.
+PROACTIVE_HOOK_DEDUP_SIZE = int(os.getenv("PROACTIVE_HOOK_DEDUP_SIZE", "8"))
+_recent_proactive_hooks: dict = {}  # chat_id -> list of recent hook sentences
+
+# Question memory — tracks questions the bot has asked recently; avoids repeating them.
+QUESTION_MEMORY_SIZE = int(os.getenv("QUESTION_MEMORY_SIZE", "8"))
+_recent_questions: dict = {}  # chat_id -> list of recent questions
+
+_QUESTION_RE = re.compile(r"[^.!?…]*\?")  # quick sentence-level question extractor
+
+
+def _extract_last_question(text: str) -> str:
+    matches = _QUESTION_RE.findall(text)
+    return matches[-1].strip() if matches else ""
+
+# Lull detection: consecutive terse replies trigger a gentle approach shift.
+_terse_count: dict = {}  # chat_id -> int
+LULL_THRESHOLD = int(os.getenv("LULL_THRESHOLD", "3"))
+
+def _is_terse(text: str) -> bool:
+    return len(text.strip()) <= 15
+
+# Gap-aware opener: when user returns after a long absence, note it in that turn's context.
+GAP_AWARE_HOURS = float(os.getenv("GAP_AWARE_HOURS", "12"))
+
 
 async def send_triggered(context: ContextTypes.DEFAULT_TYPE, chat_id: int, trigger: str):
     """Generate and deliver an unprompted message from a [SYSTEM: ...] trigger (no user message to react to)."""
@@ -3662,8 +5830,21 @@ async def send_triggered(context: ContextTypes.DEFAULT_TYPE, chat_id: int, trigg
     messages = assemble_messages(chat_id, trigger)
     text = await reply_with_typing(context, chat_id, messages, fallback=FALLBACK_MODEL)
     text = await maybe_search(context, chat_id, messages, text, uname)
+    if _looks_like_refusal(text):
+        # The provider's content filter is probabilistic — regenerate once before giving up,
+        # so a one-off filter hit doesn't silently eat her reach-out.
+        print(f"[proactive] provider refused; retrying once for chat {chat_id}.")
+        text = await reply_with_typing(context, chat_id, messages, fallback=FALLBACK_MODEL)
+        if _looks_like_refusal(text):
+            print(f"[proactive] still refused after retry; skipping tick for chat {chat_id}.")
+            return ""
     clean, _reaction, selfie_hint = extract_tags(text)
+    # Store a synthetic user entry so conversation history maintains proper user/assistant
+    # alternation. Without it, two consecutive assistant turns confuse some models when
+    # the user replies and the history is dumped into the next request.
+    remember(chat_id, "user", f"[you reached out to {uname} first — no incoming message]")
     remember(chat_id, "assistant", clean or ("[sent a selfie]" if selfie_hint is not None else ""))
+    save_state()
     if clean:
         await send_bubbles(context, chat_id, clean)
     if selfie_hint is not None:
@@ -3673,9 +5854,123 @@ async def send_triggered(context: ContextTypes.DEFAULT_TYPE, chat_id: int, trigg
     return text
 
 
+def _todays_memory_note(chat_id: int) -> str:
+    """Check if today matches a notable stored date (birthday, anniversary, milestone first)."""
+    today = datetime.now(tz=TZ) if TZ else datetime.now()
+    # Match "Jun 22", "june 22", "6/22", "06/22" style patterns
+    fmt_long = today.strftime("%b %d").lower()       # "jun 22"
+    fmt_slash = f"{today.month}/{today.day}"         # "6/22"
+    fmt_slash0 = today.strftime("%m/%d")             # "06/22"
+    date_tokens = {fmt_long, fmt_slash, fmt_slash0}
+    recurring_keywords = {"birthday", "anniversary", "born", "together", "first", "met"}
+
+    hits = []
+    for f in (facts.get(chat_id) or []) + (recent_facts.get(chat_id) or []):
+        fl = f.lower()
+        if any(tok in fl for tok in date_tokens):
+            if any(k in fl for k in recurring_keywords):
+                hits.append(f.strip())
+    for m in (milestones.get(chat_id) or []):
+        ms_dt = datetime.fromtimestamp(m["ts"], tz=TZ) if TZ else datetime.fromtimestamp(m["ts"])
+        if ms_dt.month == today.month and ms_dt.day == today.day and ms_dt.year != today.year:
+            hits.append(f"today is the anniversary of: {m['text']}")
+
+    if hits:
+        return " Important: today is a significant date — " + "; ".join(hits[:3]) + ". Reference it naturally if you reach out."
+    return ""
+
+
+def _generate_proactive_hook(chat_id: int, uname: str) -> str:
+    """Sync: one-sentence seed of what the character has on her mind right now.
+    Draws on life arc, weather, user notes, and recent conversation."""
+    parts = []
+    life_arc = _read_life_arc()
+    if life_arc:
+        parts.append(f"{NAME}'s life right now: {life_arc[:300]}")
+    weather = (_weather_cache.get("text") or "").strip()
+    if weather:
+        parts.append(f"Current weather: {weather}")
+    unotes = _read_user_notes()
+    if unotes:
+        parts.append(f"Things going on with {uname}: {unotes[:200]}")
+    recent = conversation_history.get(chat_id, [])[-4:]
+    if recent:
+        snippet = " / ".join(
+            f"{'her' if m['role'] == 'assistant' else uname}: {m['content'][:80].strip()}"
+            for m in recent
+        )
+        parts.append(f"Last exchange: {snippet}")
+    if not parts:
+        return ""
+    recent_hooks = (_recent_proactive_hooks.get(chat_id) or [])[-PROACTIVE_HOOK_DEDUP_SIZE:]
+    avoid = ""
+    if recent_hooks:
+        avoid = (
+            f"\n\nAvoid repeating the mood, topic, or type of hook from these recent ones:\n"
+            + "\n".join(f"- {h}" for h in recent_hooks)
+        )
+    sys_msg = (
+        f"You are helping {NAME} decide what to text {uname}. "
+        f"Based on the context below, write ONE short sentence (10-20 words) describing "
+        f"something specific that is genuinely on {NAME}'s mind right now — "
+        f"could be a passing thought, something she noticed, a memory, something annoying her, "
+        f"something she's curious about, a thing from her day, or nothing in particular. "
+        f"Vary the register — not every message is a check-in or an observation about the city. "
+        f"Be concrete and specific to who she is. No filler. No quotes around the sentence."
+        + avoid
+    )
+    try:
+        result = call_nanogpt(
+            [{"role": "system", "content": sys_msg},
+             {"role": "user", "content": "\n".join(parts)}],
+            model=MOOD_MODEL,
+        ).strip()
+        if _looks_like_refusal(result):
+            return ""  # don't inject a moderation refusal as her "thought"
+        if result:
+            buf = _recent_proactive_hooks.setdefault(chat_id, [])
+            buf.append(result)
+            if len(buf) > PROACTIVE_HOOK_DEDUP_SIZE:
+                buf.pop(0)
+        return result
+    except Exception:
+        return ""
+
+
 async def send_proactive(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
     uname = user_names.get(chat_id, "you")
     trigger = PROACTIVE_INSTRUCTION.format(name=NAME, user=uname)
+    hook = await asyncio.to_thread(_generate_proactive_hook, chat_id, uname)
+    if hook:
+        trigger = trigger[:-1] + f" Something specific on her mind right now: {hook}]"
+    # Inject the last exchange so the model can actually reference what was last discussed,
+    # rather than defaulting to a generic check-in.
+    recent = conversation_history.get(chat_id, [])[-4:]
+    if recent:
+        snippet = " / ".join(
+            f"{'you' if m['role'] == 'assistant' else uname}: {m['content'][:100].strip()}"
+            for m in recent
+        )
+        trigger = trigger[:-1] + (
+            f" Last exchange for context (use it naturally if it fits, don't recap it): {snippet}]"
+        )
+    # Inject a note if today is a special date stored in memory
+    date_note = _todays_memory_note(chat_id)
+    if date_note:
+        trigger = trigger[:-1] + date_note + "]"
+    sched_today = _read_schedule_today()
+    if sched_today:
+        trigger = trigger[:-1] + (
+            f" What she's got going on today: {sched_today[:200]}."
+            f" If something from it fits the reach-out naturally, draw on it.]"
+        )
+    reads = _read_reading()
+    if reads:
+        trigger = trigger[:-1] + (
+            " Something she read recently and has a take on (work it in naturally in her voice"
+            " only if it fits, don't force it; if she brings it up she can drop the link): "
+            + reads[-1] + "]"
+        )
     if SEARCH_ENABLED and random.random() < PROACTIVE_AMBIENT_CHANCE:
         trigger = trigger[:-1] + PROACTIVE_AMBIENT_HINT.format(location=WEATHER_LOCATION) + "]"
     elif selfie_ready() and random.random() < PROACTIVE_SELFIE_CHANCE:
@@ -3799,6 +6094,9 @@ async def heartbeat(context: ContextTypes.DEFAULT_TYPE):
         _save_draft(owner, "wanted to check in but it was quiet hours")
         print("[heartbeat] Quiet hours; saved draft.")
         return
+    if _is_quiet(owner):
+        print("[heartbeat] User /quiet active; skipping.")
+        return
     if not _check_nudge_budget(owner):
         _save_draft(owner, "had something to say but hit the daily nudge limit")
         print("[heartbeat] Nudge budget exhausted; saved draft.")
@@ -3835,48 +6133,391 @@ async def heartbeat_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"❌ Heartbeat failed: {str(e)}")
 
 
-async def reflection_job(context: ContextTypes.DEFAULT_TYPE):
+def _overnight_mood_reset(chat_id: int):
+    """Nightly: gently drift negative moods toward neutral — sleep softens a bad day."""
+    s = mood_now(chat_id)
+    if s >= 0:
+        return  # positive moods don't need nudging
+    m = moods.get(chat_id) or {}
+    m["score"] = round(s * 0.45, 3)  # pull roughly halfway toward 0
+    m.pop("label", None)  # stale label — let the next exchange set a fresh one
+    m.pop("_gap_hours", None)
+    moods[chat_id] = m
+    save_state()
+    print(f"[mood] overnight reset: {s:+.2f} -> {m['score']:+.2f} for chat {chat_id}")
+
+
+async def reading_job(context: ContextTypes.DEFAULT_TYPE):
+    if READING_ENABLED:
+        await update_reading()
+
+
+async def nightly_maintenance(context: ContextTypes.DEFAULT_TYPE):
+    # Nightly: long-term memory promotion, milestone detection, overnight mood reset.
     owner = get_owner()
     if owner is None:
         return
     try:
-        await reflect(owner)
-    except Exception as e:
-        print("[reflect] Error:", e)
-    try:
         await maintain_long_term_memory(owner)
     except Exception as e:
         print("[memory] long-term promotion error:", e)
-
-
-async def reflect_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
     try:
-        await reflect(chat_id)
-        await update.message.reply_text("🪞 Reflection done.")
+        await update_milestones(owner)
     except Exception as e:
-        await update.message.reply_text(f"❌ Reflection failed: {str(e)}")
+        print("[milestones] detection error:", e)
+    _overnight_mood_reset(owner)
 
 
-async def selfimage_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Quick dashboard: mood, outfit, today's context, and time since last message."""
     chat_id = update.effective_chat.id
-    items = beliefs.get(chat_id, {}).get("items") or {}
-    if not items:
-        await update.message.reply_text("Nothing yet — runs at the first nightly reflection.")
+    lines = [f"*{NAME} — status*", ""]
+
+    label = mood_label(chat_id)
+    s = mood_now(chat_id)
+    filled = max(0, round((s + 3) / 6 * 10))
+    bar = "█" * filled + "░" * (10 - filled)
+    mood_str = f"{label}  " if label else ""
+    lines.append(f"*Mood:* {mood_str}[{bar}]  {s:+.1f}")
+
+    outfit = wardrobe.get("current")
+    if outfit:
+        lines.append(f"*Wearing:* {outfit}")
+
+    life_arc = _read_life_arc()
+    if life_arc:
+        snippet = life_arc[:150] + ("…" if len(life_arc) > 150 else "")
+        lines.append(f"*Life arc:* {snippet}")
+
+    day_ctx = _read_day_context()
+    if day_ctx:
+        snippet = day_ctx[:150] + ("…" if len(day_ctx) > 150 else "")
+        lines.append(f"*Today:* {snippet}")
+
+    unotes = _read_user_notes()
+    if unotes:
+        snippet = unotes[:150] + ("…" if len(unotes) > 150 else "")
+        lines.append(f"*About you:* {snippet}")
+
+    weather = (_weather_cache.get("text") or "").strip()
+    if weather:
+        lines.append(f"*Weather:* {weather}")
+
+    qt = quiet_until.get(chat_id)
+    if qt and time.time() < qt:
+        remaining = int((qt - time.time()) / 60)
+        lines.append(f"*Quiet mode:* {remaining}m remaining")
+
+    last = last_seen.get(chat_id, 0)
+    if last:
+        gap = time.time() - last
+        if gap < 120:
+            gap_str = "just now"
+        elif gap < 3600:
+            gap_str = f"{round(gap / 60)}m ago"
+        elif gap < 86400:
+            gap_str = f"{round(gap / 3600)}h ago"
+        else:
+            gap_str = f"{round(gap / 86400)}d ago"
+        lines.append(f"*Last chat:* {gap_str}")
+
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+async def _generate_daily_events(owner: int):
+    """Generate 2-3 small life events for the day using the character's people, projects,
+    and schedule as seeds. Writes the result to day.txt so it's ready when she texts."""
+    try:
+        people = _read_people()
+        projects = _read_projects()
+        schedule_today = _read_schedule_today()
+        await ensure_weather()
+        weather = (_weather_cache.get("text") or "").strip()
+
+        ctx_parts = []
+        if schedule_today:
+            ctx_parts.append(f"Her schedule today: {schedule_today}")
+        if weather:
+            ctx_parts.append(f"Weather: {weather}")
+        if projects:
+            ctx_parts.append(f"Ongoing things in her life:\n{projects}")
+        if people:
+            ctx_parts.append(f"People in her life:\n{people}")
+
+        ctx_block = "\n\n".join(ctx_parts)
+        prompt = (
+            f"Write 2-3 small, specific things that happen to {NAME} today. "
+            f"Think ordinary texture of a real day — not dramatic, just the kind of mundane "
+            f"or mildly interesting thing that actually happens to a person. "
+            f"Each one: 1-2 sentences, written as a terse personal note (not a diary entry). "
+            f"Reference her actual people and projects naturally when they fit — don't force them."
+            + (f"\n\n{ctx_block}" if ctx_block else "")
+            + "\n\nWrite only the events, no headers, bullets, or numbering."
+        )
+        msgs = [
+            {"role": "system", "content": fill(SYSTEM_PROMPT_RAW, NAME, "")},
+            {"role": "user", "content": prompt},
+        ]
+        events = await asyncio.to_thread(_one_call, msgs, SUMMARY_MODEL)
+        events = _strip_thinking(events).strip()
+        if events:
+            DAY_FILE.write_text(events, encoding="utf-8")
+            _day_cache["text"] = events
+            _day_cache["ts"] = time.time()
+            print(f"[day-events] {NAME}: {events[:100]}…")
+    except Exception as e:
+        print(f"[day-events] failed: {e}")
+
+
+async def _rotate_day_context(context: ContextTypes.DEFAULT_TYPE):
+    """Midnight job: archive today's day.txt to memory + a dated file, then generate
+    tomorrow's events so she starts the new day with a populated context."""
+    day_ctx = _read_day_context()
+    owner = get_owner()
+    yesterday = (datetime.now(tz=TZ) if TZ else datetime.now()) - timedelta(days=1)
+    date_str = yesterday.strftime("%Y-%m-%d")
+    if day_ctx:
+        # Archive to a dated file so the day isn't lost
+        archive = BASE_DIR / f"day_{date_str}.txt"
+        try:
+            archive.write_text(day_ctx, encoding="utf-8")
+        except Exception as e:
+            print(f"[day-rotate] archive failed: {e}")
+        # Save a compact memory fact so it persists through summarization
+        if owner is not None:
+            fact = f"[{yesterday.strftime('%b %d')}] {day_ctx[:300]}"
+            rfts = recent_facts.setdefault(owner, [])
+            rfts.append(fact)
+            if len(rfts) > RECENT_FACTS_MAX:
+                rfts.pop(0)
+            save_state()
+        print(f"[day-rotate] archived {date_str}: {day_ctx[:80]}…")
+    # Generate fresh events for the new day (writes to day.txt, clears cache implicitly)
+    if owner is not None:
+        await _generate_daily_events(owner)
+    else:
+        # No owner yet — just clear the file
+        try:
+            DAY_FILE.write_text("", encoding="utf-8")
+        except Exception:
+            pass
+        _day_cache["text"] = ""
+        _day_cache["ts"] = time.time()
+
+
+# --- Reverse geocoding (OSM Nominatim — free, no key required) ---
+
+def _reverse_geocode_sync(lat: float, lon: float) -> str:
+    """Return a region name for coordinates, or '' on failure. Call via asyncio.to_thread."""
+    try:
+        url = (f"https://nominatim.openstreetmap.org/reverse"
+               f"?lat={lat}&lon={lon}&format=json&zoom=10")
+        r = _session.get(url, headers={"User-Agent": "SillyTavernBot/1.0"}, timeout=5)
+        r.raise_for_status()
+        addr = r.json().get("address", {})
+        parts = [p for p in [
+            addr.get("county") or addr.get("city"),
+            addr.get("state"),
+        ] if p]
+        return ", ".join(parts)
+    except Exception:
+        return ""
+
+
+# --- WSDOT Traffic integration ---
+
+def _haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Return distance in miles between two lat/lon points."""
+    R = 3958.8
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlam = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2) ** 2
+    return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def _fetch_wsdot_alerts() -> list:
+    try:
+        r = _session.get(_WSDOT_ALERTS_URL, params={"AccessCode": WSDOT_API_KEY}, timeout=(10, 30))
+        r.raise_for_status()
+        return r.json().get("Alerts") or []
+    except Exception as e:
+        log.warning("[traffic] alerts fetch failed: %s", e)
+        return []
+
+
+def _fetch_wsdot_times() -> list:
+    try:
+        r = _session.get(_WSDOT_TIMES_URL, params={"AccessCode": WSDOT_API_KEY}, timeout=(10, 30))
+        r.raise_for_status()
+        data = r.json()
+        return data if isinstance(data, list) else []
+    except Exception as e:
+        log.warning("[traffic] travel times fetch failed: %s", e)
+        return []
+
+
+def _alert_loc(alert: dict):
+    loc = alert.get("StartRoadwayLocation") or {}
+    return loc.get("Latitude"), loc.get("Longitude")
+
+
+def _filter_nearby(alerts: list, lat: float, lon: float, radius: float) -> list:
+    out = []
+    for a in alerts:
+        alat, alon = _alert_loc(a)
+        if alat is not None and alon is not None and _haversine(lat, lon, alat, alon) <= radius:
+            out.append(a)
+    return out
+
+
+def _format_alert(a: dict) -> str:
+    loc = a.get("StartRoadwayLocation") or {}
+    headline = a.get("HeadlineDescription") or "Incident"
+    desc = loc.get("Description", "")
+    priority = a.get("Priority", "")
+    icon = {"Low": "🟡", "Medium": "🟠", "High": "🔴"}.get(priority, "⚠️")
+    return f"{icon} {headline}" + (f"\n   📍 {desc}" if desc else "")
+
+
+def _congestion_icon(current, average) -> str:
+    if not average:
+        return "⚪"
+    r = current / average
+    if r >= 1.5:
+        return "🔴"
+    if r >= 1.2:
+        return "🟠"
+    if r >= 1.05:
+        return "🟡"
+    return "🟢"
+
+
+def _format_travel_times(times: list, lat=None, lon=None) -> str:
+    if lat is not None:
+        # Include routes whose start or end is within 3x the alert radius of the user
+        radius = TRAFFIC_RADIUS_MILES * 3
+        times = [
+            t for t in times
+            if any(
+                (p.get("Latitude") is not None and
+                 _haversine(lat, lon, p["Latitude"], p["Longitude"]) <= radius)
+                for p in [t.get("StartPoint") or {}, t.get("EndPoint") or {}]
+            )
+        ] or times[:10]
+    else:
+        times = times[:12]
+
+    lines = []
+    for t in times:
+        name = t.get("Name", "Unknown route")
+        current = t.get("CurrentTime")
+        average = t.get("AverageTime")
+        if current is None:
+            continue
+        icon = _congestion_icon(current, average)
+        delay = f" (+{current - average} min)" if average and current > average else ""
+        lines.append(f"{icon} {name}: {current} min{delay}")
+    return "\n".join(lines) if lines else "No travel time data available."
+
+
+async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Store the user's location (static or live); for traffic-enabled bots, acknowledge it."""
+    chat_id = update.effective_chat.id
+    loc = (update.message or update.edited_message).location
+
+    live_until = None
+    if loc.live_period:
+        live_until = time.time() + loc.live_period
+
+    user_location[chat_id] = {
+        "lat": loc.latitude,
+        "lon": loc.longitude,
+        "ts": time.time(),
+        "live_until": live_until,
+    }
+    save_state()
+
+    if TRAFFIC_ENABLED and update.message:  # only reply on the initial share, not every live update
+        if loc.live_period:
+            await update.message.reply_text(
+                "📍 Got your live location. I'll keep an eye on traffic around you "
+                "and give you a heads-up if anything pops up nearby."
+            )
+        else:
+            await update.message.reply_text(
+                "📍 Got it. Use /traffic or /incidents to check what's around there."
+            )
+
+
+async def traffic_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not TRAFFIC_ENABLED:
+        await update.message.reply_text("Traffic monitoring isn't set up (WSDOT_API_KEY missing).")
         return
-    lines = [f"• {t}: {d['score']}/10 (baseline {d['anchor']}/10)" for t, d in items.items()]
-    recs = recommendations.get(chat_id, [])
-    open_recs = [r for r in recs if r["status"] == "open"]
-    resolved = [r for r in recs if r["status"] != "open"]
-    rec_lines = [f"• {r['text']}" for r in open_recs] or ["(none)"]
-    res_lines = [f"• {r['text']} — {r['outcome']}: {r['note']}" for r in resolved[-5:]] or ["(none)"]
-    goal = (next_goals.get(chat_id) or "").strip() or "(none)"
-    await update.message.reply_text(
-        f"🪞 {NAME}'s self-image\n\n" + "\n".join(lines) +
-        "\n\nOpen (waiting on an outcome):\n" + "\n".join(rec_lines) +
-        "\n\nRecently resolved:\n" + "\n".join(res_lines) +
-        f"\n\nNext-conversation goal:\n{goal}"
-    )
+    chat_id = update.effective_chat.id
+    loc = user_location.get(chat_id)
+    times = await asyncio.to_thread(_fetch_wsdot_times)
+    if loc:
+        header = f"🚗 Traffic near you (within {TRAFFIC_RADIUS_MILES:.0f} mi)"
+        body = _format_travel_times(times, lat=loc["lat"], lon=loc["lon"])
+    else:
+        header = "🚗 Western Washington traffic"
+        body = _format_travel_times(times)
+    await update.message.reply_text(f"{header}\n\n{body}")
+
+
+async def incidents_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not TRAFFIC_ENABLED:
+        await update.message.reply_text("Traffic monitoring isn't set up (WSDOT_API_KEY missing).")
+        return
+    chat_id = update.effective_chat.id
+    alerts = await asyncio.to_thread(_fetch_wsdot_alerts)
+    open_alerts = [a for a in alerts if (a.get("EventStatus") or "").lower() == "open"]
+
+    loc = user_location.get(chat_id)
+    if loc:
+        to_show = _filter_nearby(open_alerts, loc["lat"], loc["lon"], TRAFFIC_RADIUS_MILES)
+        header = f"⚠️ Incidents within {TRAFFIC_RADIUS_MILES:.0f} mi of you"
+        footer = ""
+    else:
+        to_show = open_alerts[:15]
+        header = "⚠️ Western Washington incidents"
+        footer = "\n\nShare your location to see incidents near you."
+
+    if not to_show:
+        await update.message.reply_text(f"{header}\n\nNo active incidents.{footer}")
+        return
+    lines = [_format_alert(a) for a in to_show[:15]]
+    await update.message.reply_text(f"{header}\n\n" + "\n\n".join(lines))
+
+
+async def traffic_poll_job(context: ContextTypes.DEFAULT_TYPE):
+    """Runs every TRAFFIC_POLL_MINUTES — sends proactive alert for new nearby incidents."""
+    if not TRAFFIC_ENABLED:
+        return
+    alerts = await asyncio.to_thread(_fetch_wsdot_alerts)
+    open_alerts = [a for a in alerts if (a.get("EventStatus") or "").lower() == "open"]
+
+    for chat_id, loc in list(user_location.items()):
+        live_until = loc.get("live_until")
+        if not live_until or time.time() > live_until:
+            continue  # only proactive alerts when live location is active
+
+        nearby = _filter_nearby(open_alerts, loc["lat"], loc["lon"], TRAFFIC_RADIUS_MILES)
+        known = seen_incidents.get(chat_id, set())
+        new = [a for a in nearby if str(a.get("AlertID", "")) not in known]
+        if not new:
+            continue
+
+        seen_incidents.setdefault(chat_id, set()).update(str(a["AlertID"]) for a in new)
+        lines = [_format_alert(a) for a in new[:5]]
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="⚠️ New incident(s) near you:\n\n" + "\n\n".join(lines),
+            )
+        except Exception as e:
+            log.warning("[traffic] alert send failed for %s: %s", chat_id, e)
 
 
 # --- Main ---
@@ -3887,12 +6528,98 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
         print(f"[net] transient: {err.__class__.__name__}: {err}")  # one quiet line
         return
     import traceback
-    print("[error] " + "".join(
-        traceback.format_exception(type(err), err, err.__traceback__)
-    ))
+    tb = "".join(traceback.format_exception(type(err), err, err.__traceback__))
+    print("[error] " + tb)
+    # Surface the error to the user so button failures aren't silent
+    try:
+        if update and hasattr(update, "callback_query") and update.callback_query:
+            await update.callback_query.message.reply_text(f"❌ {type(err).__name__}: {err}")
+        elif update and hasattr(update, "effective_chat") and update.effective_chat:
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id, text=f"❌ {type(err).__name__}: {err}"
+            )
+    except Exception:
+        pass
+
+
+def _acquire_termux_wake_lock():
+    import shutil, subprocess
+    if shutil.which("termux-wake-lock"):
+        try:
+            subprocess.run(["termux-wake-lock"], check=True, timeout=5)
+            log.info("Termux wake lock acquired.")
+        except Exception as e:
+            log.warning("Could not acquire Termux wake lock: %s", e)
+
+
+_BASE_COMMANDS = [
+    BotCommand("help", "Show all commands"),
+    BotCommand("start", "Reset and restart"),
+    BotCommand("clear", "Wipe conversation history"),
+    BotCommand("menu", "Open the inline button menu"),
+    BotCommand("status", "Quick status: mood, outfit, today's context"),
+    BotCommand("memory", "View what I remember"),
+    BotCommand("remember", "Save a fact"),
+    BotCommand("forget", "Wipe all memory (or /forget <keyword> to remove matching facts)"),
+    BotCommand("addmem", "Add an NPC/world memory note"),
+    BotCommand("mems", "List NPC/world memory notes"),
+    BotCommand("delmem", "Remove a memory note (keyword or number)"),
+    BotCommand("correct", "Fix a wrong memory: /correct <wrong> => <right>"),
+    BotCommand("recall", "Search memory for a keyword"),
+    BotCommand("exportmemory", "Export full memory as text"),
+    BotCommand("milestones", "View relationship milestones"),
+    BotCommand("reading", "See what she's read lately"),
+    BotCommand("readnow", "Fetch a fresh reading now"),
+    BotCommand("pin", "Pin something I always carry"),
+    BotCommand("pinned", "List pinned memories"),
+    BotCommand("unpin", "Remove a pinned memory"),
+    BotCommand("boundary", "Add a soft boundary note"),
+    BotCommand("boundaries", "List boundaries"),
+    BotCommand("mood", "Check her current mood"),
+    BotCommand("vibe", "Set a timed vibe (cozy/flirty/serious…)"),
+    BotCommand("vent", "Toggle vent mode (listening only)"),
+    BotCommand("energy", "Set your energy level (high/low/crash)"),
+    BotCommand("selfie", "Generate a selfie"),
+    BotCommand("wardrobe", "List outfits"),
+    BotCommand("addoutfit", "Add an outfit"),
+    BotCommand("outfit", "Set current outfit"),
+    BotCommand("deloutfit", "Remove an outfit"),
+    BotCommand("remindme", "One-off reminder (30m, 2h, 18:30…)"),
+    BotCommand("setreminder", "Daily recurring reminder"),
+    BotCommand("reminders", "List reminders"),
+    BotCommand("delreminder", "Remove a reminder"),
+    BotCommand("cron", "Add a recurring scheduled task"),
+    BotCommand("crons", "List recurring tasks"),
+    BotCommand("crondel", "Remove a recurring task"),
+    BotCommand("nudges", "View today's proactive message budget"),
+    BotCommand("heartbeat", "Trigger a proactive message now"),
+    BotCommand("voice", "Toggle voice replies on/off"),
+    BotCommand("model", "Show current model"),
+    BotCommand("setmodel", "Change a model setting"),
+    BotCommand("settings", "Show current settings"),
+    BotCommand("usage", "Token usage stats"),
+    BotCommand("chatid", "Show your chat ID"),
+    BotCommand("backup", "Download a memory backup"),
+]
+
+_PAYMENT_COMMANDS = [
+    BotCommand("addpayment", "Add a monthly bill"),
+    BotCommand("addevery", "Add a recurring bill every N days"),
+    BotCommand("payments", "List all bills"),
+    BotCommand("delpayment", "Remove a bill"),
+    BotCommand("editpayment", "Edit a bill field"),
+    BotCommand("week", "Payment summary for this week"),
+    BotCommand("remindpayments", "Trigger payment reminder now"),
+]
+
+
+async def _register_commands(application):
+    cmds = _BASE_COMMANDS + (_PAYMENT_COMMANDS if PAYMENTS_ENABLED else [])
+    await application.bot.set_my_commands(cmds)
 
 
 def main():
+    _acquire_termux_wake_lock()
     apply_overrides()
     app = (
         ApplicationBuilder()
@@ -3902,11 +6629,16 @@ def main():
         .write_timeout(30)
         .pool_timeout(30)
         .get_updates_read_timeout(40)
+        .post_init(_register_commands)
         .build()
     )
 
     app.add_error_handler(on_error)
+    app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("status", status_cmd))
+    app.add_handler(CommandHandler("card", card_cmd))
+    app.add_handler(CommandHandler("setcard", setcard_cmd))
     app.add_handler(CommandHandler("model", model_info))
     app.add_handler(CommandHandler("setmodel", setmodel_cmd))
     app.add_handler(CommandHandler("settings", settings_cmd))
@@ -3917,10 +6649,16 @@ def main():
     app.add_handler(CommandHandler("selfie", selfie_cmd))
     app.add_handler(CommandHandler("memory", memory_cmd))
     app.add_handler(CommandHandler("exportmemory", export_memory_cmd))
+    app.add_handler(CommandHandler("milestones", milestones_cmd))
+    app.add_handler(CommandHandler("reading", reading_cmd))
+    app.add_handler(CommandHandler("readnow", readnow_cmd))
     app.add_handler(CommandHandler("remember", remember_cmd))
     app.add_handler(CommandHandler("forget", forget_cmd))
-    app.add_handler(CommandHandler("selfimage", selfimage_cmd))
-    app.add_handler(CommandHandler("reflect", reflect_now))
+    app.add_handler(CommandHandler("recall", recall_cmd))
+    app.add_handler(CommandHandler("addmem", addmem_cmd))
+    app.add_handler(CommandHandler("mems", mems_cmd))
+    app.add_handler(CommandHandler("delmem", delmem_cmd))
+    app.add_handler(CommandHandler("correct", correct_cmd))
     if PAYMENTS_ENABLED:
         app.add_handler(CommandHandler("addpayment", addpayment))
         app.add_handler(CommandHandler("addevery", addevery))
@@ -3930,7 +6668,17 @@ def main():
         app.add_handler(CommandHandler("remindpayments", remind_payments_now))
         app.add_handler(CommandHandler("week", remind_payments_now))
     app.add_handler(CommandHandler("backup", backup_cmd))
+    app.add_handler(CommandHandler("recap", recap_cmd))
+    app.add_handler(CommandHandler("quiet", quiet_cmd))
+    app.add_handler(CommandHandler("life", life_cmd))
+    app.add_handler(CommandHandler("people", people_cmd))
+    app.add_handler(CommandHandler("projects", projects_cmd))
+    app.add_handler(CommandHandler("schedule", schedule_cmd))
+    app.add_handler(CommandHandler("today", today_cmd))
+    app.add_handler(CommandHandler("note", note_cmd))
+    app.add_handler(CommandHandler("notes", notes_cmd))
     app.add_handler(CommandHandler("remindme", remindme))
+    app.add_handler(CommandHandler("setreminder", setreminder_cmd))
     app.add_handler(CommandHandler("reminders", list_reminders))
     app.add_handler(CommandHandler("delreminder", delreminder))
     app.add_handler(CommandHandler("cron", cron_add))
@@ -3941,50 +6689,86 @@ def main():
     app.add_handler(CommandHandler("unpin", unpin_cmd))
     app.add_handler(CommandHandler("boundary", boundary_cmd))
     app.add_handler(CommandHandler("boundaries", boundaries_cmd))
+    app.add_handler(CommandHandler("mood", mood_cmd))
     app.add_handler(CommandHandler("vibe", vibe_cmd))
     app.add_handler(CommandHandler("vent", vent_cmd))
     app.add_handler(CommandHandler("energy", energy_cmd))
-    app.add_handler(CommandHandler("addjoke", add_joke_cmd))
-    app.add_handler(CommandHandler("jokes", list_jokes_cmd))
-    app.add_handler(CommandHandler("deljoke", del_joke_cmd))
     app.add_handler(CommandHandler("wardrobe", wardrobe_cmd))
     app.add_handler(CommandHandler("addoutfit", add_outfit_cmd))
     app.add_handler(CommandHandler("outfit", outfit_cmd))
     app.add_handler(CommandHandler("deloutfit", del_outfit_cmd))
     app.add_handler(CommandHandler("nudges", nudges_cmd))
+    app.add_handler(CommandHandler("voice", voice_cmd))
     app.add_handler(CommandHandler("menu", menu_cmd))
     app.add_handler(CallbackQueryHandler(button_callback))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler(filters.Sticker.ALL, handle_sticker))
+    app.add_handler(MessageHandler(filters.VOICE, handle_voice))
+    app.add_handler(MessageHandler(filters.VIDEO | filters.VIDEO_NOTE, handle_video))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(MessageHandler(filters.LOCATION, handle_location))
+    app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE & filters.LOCATION, handle_location))
+    if TRAFFIC_ENABLED:
+        app.add_handler(CommandHandler("traffic", traffic_cmd))
+        app.add_handler(CommandHandler("incidents", incidents_cmd))
+
+    def _shutdown(sig, frame):
+        log.info("Received signal %s — saving state and shutting down.", sig)
+        save_state()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
 
     if app.job_queue is not None:
         schedule_next_heartbeat(app.job_queue)
-        print(f"💓 Heartbeat: random, every {HEARTBEAT_MIN / 3600:.0f}–{HEARTBEAT_MAX / 3600:.0f}h.")
+        log.info("Heartbeat: random, every %.0f–%.0fh.", HEARTBEAT_MIN / 3600, HEARTBEAT_MAX / 3600)
         if PAYMENTS_ENABLED:
             reminder_time = dtime(_REM_H, _REM_M, tzinfo=TZ) if TZ else dtime(_REM_H, _REM_M)
             app.job_queue.run_daily(payments_reminder, time=reminder_time)
             _wd = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][REMINDER_WEEKDAY % 7]
-            print(f"💸 Payment reminder scheduled {REMINDER_TIME} on {_wd}.")
+            log.info("Payment reminder scheduled %s on %s.", REMINDER_TIME, _wd)
         backup_time = dtime(_BK_H, _BK_M, tzinfo=TZ) if TZ else dtime(_BK_H, _BK_M)
         app.job_queue.run_daily(weekly_backup, time=backup_time)
         _bwd = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][BACKUP_WEEKDAY % 7]
-        print(f"💾 Weekly backup scheduled {BACKUP_TIME} on {_bwd}.")
+        log.info("Weekly backup scheduled %s on %s.", BACKUP_TIME, _bwd)
         reflection_time = dtime(_RF_H, _RF_M, tzinfo=TZ) if TZ else dtime(_RF_H, _RF_M)
-        app.job_queue.run_daily(reflection_job, time=reflection_time)
-        print(f"🪞 Nightly reflection scheduled {REFLECTION_TIME}.")
-        for r in reminders:  # re-arm reminders that survived a restart
+        app.job_queue.run_daily(nightly_maintenance, time=reflection_time)
+        log.info("Nightly maintenance scheduled %s.", REFLECTION_TIME)
+        if READING_ENABLED:
+            for _rt in READING_TIMES.split(","):
+                _rt = _rt.strip()
+                try:
+                    _rh, _rm = (int(x) for x in _rt.split(":"))
+                except Exception:
+                    continue
+                _rtime = dtime(_rh, _rm, tzinfo=TZ) if TZ else dtime(_rh, _rm)
+                app.job_queue.run_daily(reading_job, time=_rtime)
+            log.info("Reading feed scheduled at %s.", READING_TIMES)
+        midnight = dtime(0, 1, tzinfo=TZ) if TZ else dtime(0, 1)  # 12:01 AM
+        app.job_queue.run_daily(_rotate_day_context, time=midnight)
+        log.info("Day context rotation scheduled at midnight.")
+        for r in reminders:
             schedule_reminder(app.job_queue, r)
         if reminders:
-            print(f"⏰ Re-armed {len(reminders)} pending reminder(s).")
-        for j in cron_jobs:  # re-arm recurring tasks that survived a restart
+            log.info("Re-armed %d pending reminder(s).", len(reminders))
+        for j in cron_jobs:
             schedule_cron_job(app.job_queue, j)
         if cron_jobs:
-            print(f"🔁 Re-armed {len(cron_jobs)} scheduled task(s).")
+            log.info("Re-armed %d scheduled task(s).", len(cron_jobs))
+        if TRAFFIC_ENABLED:
+            interval = TRAFFIC_POLL_MINUTES * 60
+            app.job_queue.run_repeating(traffic_poll_job, interval=interval, first=60)
+            log.info("Traffic polling: every %d min.", TRAFFIC_POLL_MINUTES)
     else:
-        print('⚠️ JobQueue unavailable — scheduled features disabled. '
-              'Install it with: pip install "python-telegram-bot[job-queue]"')
+        log.warning('JobQueue unavailable — scheduled features disabled. '
+                    'Install with: pip install "python-telegram-bot[job-queue]"')
 
-    print(f"🚀 {NAME} is running... (home: {BASE_DIR})")
+    log.info("%s is running (home: %s)", NAME, BASE_DIR)
+    if ALLOWED_USERS:
+        log.info("Access restricted to user IDs: %s", ALLOWED_USERS)
+    asyncio.set_event_loop(asyncio.new_event_loop())
     app.run_polling()
 
 
