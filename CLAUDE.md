@@ -25,3 +25,13 @@ Before hardcoding or constructing a sibling-repo path:
 Skipping step 1 is why a repo-folder lookup can fail on every attempt and a
 skill can abort after only a few turns, reporting it "can't find the repo
 folders it needs."
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues, via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+Single-context — one `CONTEXT.md` + `docs/adr/` at the repo root (created lazily as needed). See `docs/agents/domain.md`.
