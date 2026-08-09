@@ -1,15 +1,36 @@
-# Setup Guide: Your Own AI Companion on Telegram
+# Setup Guide: AI Companion Bot on Telegram
 
-This guide walks through setting up the companion bot from scratch on an Android phone using Termux. It also covers running it on a Linux VPS or Mac if you prefer.
+This guide walks through setting up the companion bot from scratch on Android (Termux). Also covers Linux VPS and Mac.
+
+<!-- evals: raw-urls-historical -->
+
+> **Historical — every `curl` in this guide is dead.** The repo went private on
+> 2026-07-28, so `raw.githubusercontent.com` fetches 404, and the phone-era layout this
+> guide describes (`~/nora-bot`, `run-bot.sh`, `update-all.sh`) manages nothing since the
+> 2026-07-26 VPS migration. To stand up a new instance, use
+> `deploy/install-vps.sh` from the checkout at `/opt/telegram-bots/.repo` — see
+> `deploy/MIGRATION.md` § "Private-repo deploys" and `OPS_MANUAL.md`. Kept for the
+> per-variable explanations, not for the commands.
 
 ---
 
 ## What You'll Need
 
-- A Telegram account
-- A NanoGPT account and API key (https://nano-gpt.com) — this is what powers the AI
-- Either: an Android phone (for Termux), a Linux VPS, or a Mac
+- A Telegram account and a bot token from @BotFather
+- An API key from an OpenAI-compatible LLM provider
+- Android (Termux), a Linux VPS, or a Mac
 - About 15–20 minutes
+
+### Choosing an LLM provider
+
+The bot works with any provider that exposes an OpenAI-compatible `/v1/chat/completions` endpoint. Set `NANOGPT_BASE` to their base URL and `NANOGPT_API_KEY` to your key. Popular options:
+
+| Provider | Base URL |
+|---|---|
+| NanoGPT (default if unset) | `https://nano-gpt.com/api/v1` |
+| OpenAI | `https://api.openai.com/v1` |
+| OpenRouter | `https://openrouter.ai/api/v1` |
+| Ollama (local) | `http://localhost:11434/v1` |
 
 ---
 
@@ -17,183 +38,251 @@ This guide walks through setting up the companion bot from scratch on an Android
 
 1. Open Telegram and search for **@BotFather**
 2. Send `/newbot`
-3. Follow the prompts — pick a name (e.g. "Priya") and a username (e.g. `priya_companion_bot`)
-4. BotFather will give you a **bot token** that looks like `7123456789:AAFxxxxx...`
-5. Save that token — you'll need it in a moment
+3. Pick a name (e.g. "Nora") and a username (e.g. `nora_companion_bot`)
+4. BotFather gives you a **bot token** like `7123456789:AAFxxxxx...` — save it
+
+If you're running multiple characters, repeat this step for each one — each character needs its own bot token.
 
 ---
 
-## Step 2: Get Your NanoGPT API Key
+## Step 2: Get Your Telegram User ID
 
-1. Go to https://nano-gpt.com and create an account
-2. Add some credits (a few dollars goes a long way)
-3. Go to your account settings and copy your API key
+1. Message **@userinfobot** on Telegram — it replies with your numeric user ID
 
----
-
-## Step 3: Get Your Telegram User ID
-
-You'll want to restrict the bot to only respond to you.
-
-1. Message **@userinfobot** on Telegram
-2. It will reply with your numeric user ID (e.g. `123456789`)
-3. Save this — you'll add it to `.env` as `ALLOWED_USERS`
+Save this — you'll add it to `.env` as `ALLOWED_USERS` to lock the bot to only you.
 
 ---
 
-## Step 4: Install the Bot
+## Step 3: Install
 
-### Option A: Android (Termux) — Recommended for always-on
+### Option A: Android (Termux) — Recommended
 
-1. Install **Termux** from F-Droid (not the Play Store version — it's outdated)
-   - https://f-droid.org/packages/com.termux/
+1. Install **Termux** from F-Droid (not the Play Store — it's outdated):
+   https://f-droid.org/packages/com.termux/
 
-2. Open Termux and run:
+2. Open Termux and install dependencies:
 ```bash
 pkg update && pkg upgrade -y
 pkg install python git tmux -y
 ```
 
-3. Clone the repo:
+3. Create the shared bot directory and download the files:
 ```bash
-git clone https://github.com/biggieb327-lgtm/sillytavernpresets.git
-cd sillytavernpresets/telegram-companion-bot
+mkdir -p ~/telegram-bot
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/bot.py -o ~/telegram-bot/bot.py
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/run-bot.sh -o ~/telegram-bot/run-bot.sh
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/update-all.sh -o ~/telegram-bot/update-all.sh
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/requirements.txt -o ~/telegram-bot/requirements.txt
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/.env.example -o ~/telegram-bot/.env.example
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/preset.txt -o ~/telegram-bot/preset.txt
 ```
 
-4. Install Python dependencies:
+4. Set up a virtual environment:
 ```bash
+cd ~/telegram-bot
+python -m venv venv
+source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-5. Copy and fill in the config:
+---
+
+## Step 4: Set Up a Character
+
+Each character runs from its own directory with its own `.env` and character card. The shared `bot.py` in `~/telegram-bot/` is used by all of them.
+
+### Single character
+
 ```bash
-cp .env.example .env
-nano .env
+mkdir ~/nora-bot
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/nora.json -o ~/nora-bot/nora.json
+cp ~/telegram-bot/.env.example ~/nora-bot/.env
+nano ~/nora-bot/.env
 ```
 
-At minimum, set:
+At minimum set:
 ```
 TELEGRAM_BOT_TOKEN=your-token-here
+NANOGPT_BASE=https://api.your-provider.com/v1
 NANOGPT_API_KEY=your-key-here
+NANOGPT_MODEL=your-model-name
 ALLOWED_USERS=your-telegram-user-id
+CHARACTER_CARD=nora.json
+BOT_TIMEZONE=America/New_York
 ```
 
-6. Start the bot:
+Preflight the config before launching (checks token shape, timezone, card,
+writable paths, state-file integrity — no network, exit 0 = ready):
 ```bash
-bash run.sh
+~/telegram-bot/venv/bin/python ~/telegram-bot/bot.py ~/nora-bot --check-config
 ```
 
-You should see `Starting Priya bot...` in the terminal. Message your bot on Telegram — it should respond.
+Start the bot:
+```bash
+bash ~/telegram-bot/run-bot.sh ~/nora-bot nora
+```
+This runs it in a tmux session under a supervisor that auto-restarts it if it ever
+crashes — you don't need to keep a terminal open or use `nohup`.
 
-7. Detach from the terminal so the bot keeps running:
-   - Press `Ctrl+B`, then `D`
-   - The bot continues running in the background
+You should see startup log lines. Message your bot on Telegram — she should respond.
+
+Detach without stopping it: attach with `tmux attach -t nora`, then press `Ctrl+B`, then `D`.
+
+---
+
+## Step 5: Run All 6 Characters
+
+Download all character cards and create a directory for each:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/nora.json          -o ~/nora-bot/nora.json
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/bonnie.json       -o ~/bonnie-bot/bonnie.json
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/cass.json         -o ~/cass-bot/cass.json
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/emily_harper.json -o ~/emily-bot/emily_harper.json
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/priya.json        -o ~/priya-bot/priya.json
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/jules_nakagawa.json -o ~/jules-bot/jules_nakagawa.json
+```
+
+Create a `.env` in each directory. Each needs its own bot token; the API key and model can be the same across all:
+
+```bash
+cp ~/telegram-bot/.env.example ~/nora-bot/.env   # then edit
+cp ~/telegram-bot/.env.example ~/bonnie-bot/.env
+# etc. — set CHARACTER_CARD= to match the filename you downloaded into each directory
+```
+
+Start (or restart) everything at once:
+```bash
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/update-all.sh | bash
+```
+
+Each character runs in its own tmux session (`nora`, `bonnie`, `cass`, `emily`, `priya`, `jules`), under a supervisor that auto-restarts it if it ever crashes. Attach to any with `tmux attach -t nora`. `update-all.sh` also doubles as your update command later — see `OPS_MANUAL.md`, or just send `/update` to a bot from Telegram once it's running.
+
+---
+
+## Step 6: Optional — Atlas Files (Local Places)
+
+Each character can have an `atlas.txt` in her directory — a list of real local places she might naturally reference in conversation. The bot samples a handful per message.
+
+Download the pre-seeded ones:
+```bash
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/nora/atlas.txt   -o ~/nora-bot/atlas.txt
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/bonnie/atlas.txt -o ~/bonnie-bot/atlas.txt
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/cass/atlas.txt   -o ~/cass-bot/atlas.txt
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/emily/atlas.txt  -o ~/emily-bot/atlas.txt
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/priya/atlas.txt  -o ~/priya-bot/atlas.txt
+```
+
+Each file is just one place per line, matching wherever that character actually lives —
+keep it geographically consistent if you edit it. Override the filename with `ATLAS_FILE=` in `.env`.
+
+---
+
+## Step 7: Optional — Selfies
+
+Drop a reference photo in the character's directory and configure in `.env`:
+
+```
+SELFIE_BASE=nora_base.png
+SELFIE_PROVIDER=gemini
+GEMINI_API_KEY=your-gemini-key-here
+```
+
+Restart, then try `/selfie` in the chat.
+
+---
+
+## Step 8: Optional — Memes
+
+Memes use bundled template images + text overlay (Pillow), not AI image generation —
+reliable, legible captions instead of AI-garbled text. Templates and the font are
+shared across all characters, not per-instance:
+
+```bash
+mkdir -p ~/telegram-bot/meme_templates ~/telegram-bot/fonts
+# Download each template you want from the repo's meme_templates/ folder, e.g.:
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/meme_templates/drake.jpg -o ~/telegram-bot/meme_templates/drake.jpg
+# ...repeat for the other templates in that folder...
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/fonts/Anton-Regular.ttf -o ~/telegram-bot/fonts/Anton-Regular.ttf
+```
+
+These are one-time assets, not part of `update-all.sh`'s routine `bot.py` pull — no
+need to re-fetch them on every deploy. Then try `/meme` in the chat, or let her reach
+for a `[meme: ...]` tag on her own when a moment calls for it.
+
+---
+
+## Step 9: Keep Android from Killing It
+
+Termux can be killed by Android's battery optimizer:
+
+1. **Settings → Apps → Termux → Battery → Unrestricted**
+2. Lock Termux in the recent apps view (long-press the card and pin it)
+
+On Samsung specifically, also check **Settings → Battery → Background usage limits** —
+add Termux to **Never sleeping apps**, and turn off **Put unused apps to sleep**.
+Newer One UI versions also have **Settings → Security and privacy → Auto Blocker**,
+which restricts apps installed outside the Play Store (which is how Termux is
+installed); either disable it or add a Termux exception. See `CLAUDE.md`'s
+Termux/Android quirks section for the full troubleshooting story if bots keep
+restarting even after this.
+
+Or run on a Linux VPS instead (~€4.50/month on Contabo — 4 vCPU/6GB RAM/100GB NVMe,
+the best RAM-per-dollar tier for running all 6 bots comfortably; see `OPS_MANUAL.md`'s
+"Running on a VPS" section for the installer).
 
 ---
 
 ### Option B: Linux VPS (Ubuntu/Debian)
 
 ```bash
-sudo apt update && sudo apt install python3 python3-pip git tmux -y
-git clone https://github.com/biggieb327-lgtm/sillytavernpresets.git
-cd sillytavernpresets/telegram-companion-bot
-pip3 install -r requirements.txt
-cp .env.example .env
-nano .env   # fill in your tokens
-bash run.sh
+sudo apt update && sudo apt install python3 python3-pip python3-venv git tmux -y
+mkdir -p ~/telegram-bot && cd ~/telegram-bot
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/bot.py -o bot.py
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/run-bot.sh -o run-bot.sh
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/requirements.txt -o requirements.txt
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/.env.example -o .env.example
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
 ```
 
-For a VPS, you may want to use a systemd service instead of tmux for auto-restart on reboot — see the ops manual for details.
+Then follow Step 4 onwards. `run-bot.sh` uses tmux and works the same here as on Termux;
+no Docker setup needed.
 
 ---
 
 ### Option C: Mac
 
 ```bash
-brew install tmux  # if you don't have it
-git clone https://github.com/biggieb327-lgtm/sillytavernpresets.git
-cd sillytavernpresets/telegram-companion-bot
-pip3 install -r requirements.txt
-cp .env.example .env
-nano .env
-bash run.sh
+brew install tmux python
+mkdir -p ~/telegram-bot && cd ~/telegram-bot
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/bot.py -o bot.py
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/run-bot.sh -o run-bot.sh
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/requirements.txt -o requirements.txt
+curl -fsSL https://raw.githubusercontent.com/biggieb327-lgtm/SillyTavernPresets/main/telegram-companion-bot/.env.example -o .env.example
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
 ```
 
----
-
-## Step 5: Test It
-
-1. Open Telegram and find your bot (search by the username you gave it)
-2. Send `/start` — the bot should send Priya's opening message
-3. Send a regular message — she should respond naturally
-
-If it doesn't respond, check the logs:
-```bash
-tmux attach -t priya
-```
-
----
-
-## Step 6: Customize the Character (Optional)
-
-The character card is `priya.json`. It's a standard SillyTavern v2 character card — you can:
-
-- Edit `description`, `personality`, `scenario`, and `first_mes` to change who she is
-- Swap in a completely different character card (rename it to `priya.json` or update `card_path` in `bot.py`)
-- Import any character from ChubAI or similar and drop the JSON into the folder
-
-Additional texting style instructions live in `preset.txt`. Edit that to change how she formats responses.
-
----
-
-## Step 7: Enable Proactive Messages (Optional)
-
-The bot can send occasional unprompted check-ins. To enable:
-
-1. Edit `.env`:
-```
-PROACTIVE_USER_ID=your-telegram-user-id
-PROACTIVE_HOUR_START=9
-PROACTIVE_HOUR_END=21
-BOT_TIMEZONE=America/New_York
-```
-
-2. Restart the bot.
-
-The bot will check every 30 minutes and has a ~30% chance of sending a message — so you'll get roughly one per day during your waking hours.
-
----
-
-## Running a Second Character
-
-Want to run Luna alongside Priya? Each character needs:
-- A separate Telegram bot token (create another bot via @BotFather)
-- A separate folder with its own `.env` and character card
-
-```bash
-mkdir ~/luna-bot
-cp .env ~/luna-bot/.env
-cp yourcard.json ~/luna-bot/priya.json   # or whatever name you use
-# edit ~/luna-bot/.env with Luna's bot token
-bash run-bot.sh ~/luna-bot luna
-```
-
----
-
-## Staying On (Android)
-
-Termux can be killed by Android's battery optimizer. To prevent this:
-
-1. Go to **Settings → Apps → Termux → Battery**
-2. Set to **Unrestricted** (or "Don't optimize")
-3. Some phones also need you to lock the Termux app in the recent apps view
-
-Alternatively, run the bot on a cheap VPS ($3–5/month on Hetzner, DigitalOcean, etc.) and SSH in from your phone.
+Then follow Step 4 onwards.
 
 ---
 
 ## Next Steps
 
-- Read the **OPS_MANUAL.md** for day-to-day commands, memory management, and troubleshooting
-- Check the available bot commands with the `/status`, `/summary`, and `/note` commands
-- Explore NanoGPT's model list to try different AI models
+Once the bot is running:
+
+- `/help` in the bot chat shows all available commands
+- `/status` gives a quick dashboard: mood, life arc, today's context, weather, last chat
+- `/audit` confirms it's actually running the version you deployed
+- Set up her **context files** from Telegram — start with `/life`, `/people`, and `/schedule` to give her something to draw on
+- Read **OPS_MANUAL.md** for day-to-day operation, the full command list, and troubleshooting
+- Read **CHANGELOG.md** before making any code changes — it has the root cause behind every fix so far
+- Edit `preset.txt` to change texting style and behavioral rules
+- Edit the character card JSON to change personality, backstory, and scenario
+- Want two characters + you in one Telegram group? That's the experimental group-chat
+  feature — setup steps in **OPS_MANUAL.md** ("Group chat"), design and guarantees in
+  **GROUP_CHAT_DESIGN.md`. Note: bots ignore all group chats unless explicitly opted
+  in via `GROUP_MODE` + `GROUP_ALLOWED_CHATS`.
